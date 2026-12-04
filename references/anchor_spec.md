@@ -50,14 +50,17 @@ Inside JSON fields (`anchors[]` or `evidence[]`), use this machine-verifiable st
 
 ---
 
-## 3. Four-Tier Automated Quote Verification (`verify_notes.py`)
+## 3. Four-Tier Literal Quote Verification & Strict `para_idx` Rule (`verify_notes.py`)
 
-When verifying each `verbatim_quote` against the cited paragraph (and ±1 adjacent paragraph / cited page fallback), `verify_notes.py` applies four deterministic tiers:
+**Important Distinction:** Quote verification proves **literal text appearance** in the cited source block — it does NOT by itself prove semantic claim accuracy (direction, group assignment, unit, or preconditions are audited separately in `semantic_audit` and via the mandatory per-finding blind reread!).
 
+When `para_idx` is explicitly declared on an anchor, `verify_notes.py` checks that exact paragraph (plus `para_idx + 1` only if `continues_next` is flagged across a page/column break). If the quote is NOT in the declared `para_idx` and instead lives in a different paragraph on the same page or another page, `verify_notes.py` **fails the anchor** and prints an exact relocation hint (`Fix -> para_idx=...`) instead of silently passing! When `total_quotes == 0` or `numbers_checked == 0`, rates report `None` (`N/A`), never `1.0`.
+
+Four progressive literal-text tiers:
 1. **`exact`**: Literal substring match against extracted source text.
-2. **`normalized_exact`**: Exact match after normalizing PDF ligatures (`ﬁ`->`fi`), line-wrap hyphenation (`inter-\nnational`->`international`), smart quotes/dashes, whitespace runs, and spurious CJK inter-character spaces.
-3. **`ellipsis_verified`**: Splits on `...` / `…` / `[...]` and confirms every segment occurs in strict order within the cited paragraph/page.
-4. **`compact_verified` / `ellipsis_compact_verified`**: Punctuation-tolerant alphanumeric/CJK match (requires ≥ 15 compact chars) to tolerate minor PDF math punctuation spacing artifacts.
+2. **`normalized_exact`**: Exact match after normalizing PDF ligatures (`ﬁ`->`fi`), line-wrap hyphenation (`inter-\nnational`->`international`), smart quotes/dashes, whitespace runs, table pipes, and spurious CJK inter-character spaces.
+3. **`ellipsis_verified`**: Splits on `...` / `…` / `[...]` and confirms every segment occurs in strict order within the cited paragraph/page range.
+4. **`compact_verified` / `ellipsis_compact_verified`**: Punctuation-tolerant alphanumeric/CJK match (requires ≥ 12 compact chars) to tolerate minor PDF math punctuation spacing artifacts.
 
 ### Auto-Relocation on Miss
 If a quote fails all four tiers on the cited `pdf_page` / `para_idx`, `verify_notes.py` automatically searches the entire `doc_index.json`. If the quote exists on a different page/paragraph (e.g., off-by-one page drift), it emits a precise relocation hint:

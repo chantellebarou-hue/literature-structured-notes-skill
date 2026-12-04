@@ -4,12 +4,13 @@
 In a single command, this script:
   1. Runs inspect_case.py -> /app/work/case_plan.json
   2. Extracts a deep recursive contract checklist -> /app/work/contract_checklist.md
-     and a structural (empty) JSON scaffold -> /app/work/draft_skeleton.json
-  3. Runs parse_and_index.py -> /app/work/doc_index.json, section_map.json, chunks/
+     (omits prefilled empty draft_skeleton.json by default to avoid placeholder leakage)
+  3. Runs parse_and_index.py with a wall-clock time-budget guard -> /app/work/doc_index.json,
+     section_map.json, chunks/
   4. Builds budget-adaptive reading packet(s) -> /app/work/reading_packet.md
-     (or part1..partN for ultra-long / multi-document cases), embedding full tables,
-     figures, equations, abbreviations, sample-size signals, and anchor-tagged body text
-     while keeping bulky reference lists out of the main context window.
+     (or reading_packet_index.md + part1..partN), splitting even ultra-long single sections
+     (>26k chars) along anchor-tagged paragraph boundaries (and huge paragraphs by char offset
+     with identical para_idx) while embedding quality-gated tables and unread-page alerts.
 """
 
 from __future__ import annotations
@@ -113,8 +114,8 @@ def _extract_primary_schema_obj(raw_contract: Any) -> Optional[Dict[str, Any]]:
     return None
 
 
-def write_contract_artifacts(plan: Dict[str, Any], work_dir: Path) -> Tuple[Path, Path]:
-    """Generate contract_checklist.md and purely structural draft_skeleton.json."""
+def write_contract_artifacts(plan: Dict[str, Any], work_dir: Path, emit_skeleton: bool = False) -> Tuple[Path, Optional[Path]]:
+    """Generate contract_checklist.md (and optional draft_skeleton.json only when explicitly requested)."""
     case_id = plan.get("case_id", "unknown_case")
     contract = plan.get("output_contract", {})
     raw_contract = contract.get("raw_contract")
@@ -155,32 +156,23 @@ def write_contract_artifacts(plan: Dict[str, Any], work_dir: Path) -> Tuple[Path
     checklist_path = work_dir / "contract_checklist.md"
     checklist_path.write_text("\n".join(md) + "\n", encoding="utf-8")
 
-    # Build purely structural scaffold (never prefilled answers!)
-    if schema_obj:
-        skeleton = _build_skeleton_from_schema(schema_obj, case_id)
-        if not isinstance(skeleton, dict):
-            skeleton = {"case_id": case_id}
-        if not strict:
-            for base_k, default_v in [("case_id", case_id), ("status", ""), ("sources", []), ("uncertainty", []), ("change_records", [])]:
-                skeleton.setdefault(base_k, default_v)
-    else:
-        skeleton = {
-            "case_id": case_id,
-            "status": "",
-            "status_reason": "",
-            "executive_summary": "",
-            "paper_card": {},
-            "sections": [],
-            "key_findings": [],
-            "knowledge_points": [],
-            "unreported_items": [],
-            "conflicts": [],
-            "sources": [],
-            "uncertainty": [],
-            "change_records": [],
-        }
-    skeleton_path = work_dir / "draft_skeleton.json"
-    common.save_json(skeleton_path, skeleton)
+    skeleton_path: Optional[Path] = None
+    if emit_skeleton:
+        if schema_obj:
+            skeleton = _build_skeleton_from_schema(schema_obj, case_id)
+            if not isinstance(skeleton, dict):
+                skeleton = {"case_id": case_id}
+            if not strict:
+                for base_k, default_v in [("case_id", case_id), ("status", ""), ("sources", []), ("uncertainty", []), ("change_records", [])]:
+                    skeleton.setdefault(base_k, default_v)
+        else:
+            skeleton = {
+                "case_id": case_id, "status": "", "status_reason": "", "executive_summary": "",
+                "paper_card": {}, "sections": [], "key_findings": [], "knowledge_points": [],
+                "unreported_items": [], "conflicts": [], "sources": [], "uncertainty": [], "change_records": [],
+            }
+        skeleton_path = work_dir / "draft_skeleton.json"
+        common.save_json(skeleton_path, skeleton)
     return checklist_path, skeleton_path
 
 
@@ -222,7 +214,12 @@ def build_reading_packets(
         if d.get("dual_page_numbering_detected"):
             header_lines.append(f"  - **DUAL PAGE NUMBERING:** {d.get('dual_page_samples', [])} -> ALWAYS put 1-indexed `pdf_page` in `pdf_page` and note `printed_page`!")
         if d.get("ocr_pages"):
-            header_lines.append(f"  - **OCR USED ON PAGES:** {d['ocr_pages']} -> tag OCR-derived items `needs_human_review` and record confidence in `uncertainty`.")
+            header_lines.append(f"  - **OCR USED ON PAGES:** {d['ocr_pages']} -> tag OCR-derived items `needs_human_review` (review all OCR <80 conf and verify high-conf numbers/units visually) and record in `uncertainty`.")
+        if d.get("unread_pages") or d.get("ocr_skipped_due_to_budget"):
+            header_lines.append(
+                f"  - **UNREAD / BUDGET-SKIPPED PAGES:** unread={d.get('unread_pages', [])}, ocr_skipped={d.get('ocr_skipped_due_to_budget', [])} "
+                f"-> MUST set status=`partial` and disclose exact unread pages in `uncertainty`!"
+            )
         if d.get("page_warnings"):
             for pw in d["page_warnings"][:8]:
                 header_lines.append(f"  - Page {pw['pdf_page']} warning: {'; '.join(pw['warnings'])}")
@@ -256,23 +253,67 @@ def build_reading_packets(
                 header_lines.append("- **Sample-Size Signals Across Sections (check for Abstract vs. Methods/Table discrepancies):**")
                 for sid, items in list(vals_by_sec.items())[:8]:
                     header_lines.append(f"  - `{sid}`: " + "; ".join(items[:4]))
-        # Structured Markdown tables (non-empty, excluding reference-page diagram false positives)
+        # R5 Quality-gated tables (never inject mangled word-sliced grids blindly!)
         md_tables = [
             t for t in d.get("tables", [])
-            if t.get("markdown") and t.get("sec_id") != "S_References"
+            if (t.get("markdown") or t.get("visual_lines")) and t.get("sec_id") != "S_References"
         ]
         if md_tables:
-            header_lines.append("- **Reconstructed Tables (full Markdown):**")
+            header_lines.append("- **Reconstructed Tables (quality-gated):**")
             for t in md_tables[:15]:
-                header_lines.append(f"  - **{t['anchor']}** ({t.get('row_count', '?')}x{t.get('col_count', '?')}):")
-                header_lines.append(t["markdown"])
+                tq = t.get("table_quality", "ok")
+                q_badge = ""
+                if tq == "reconstructed_multilevel_verify_raw":
+                    q_badge = " **[MULTI-LEVEL / SPANNED CELLS — VERIFY RAW PAGE BEFORE CITING]**"
+                elif tq == "degraded_verify_raw_page":
+                    q_badge = " **[DEGRADED TABLE — VERIFY RAW PAGE; RAW VISUAL ROWS BELOW]**"
+                header_lines.append(f"  - **{t['anchor']}** ({t.get('row_count', '?')}x{t.get('col_count', '?')}, quality=`{tq}`){q_badge}:")
+                if tq == "degraded_verify_raw_page" or not t.get("markdown"):
+                    for vl in (t.get("visual_lines") or [])[:30]:
+                        header_lines.append(f"    - `{vl}`")
+                else:
+                    header_lines.append(t["markdown"])
                 header_lines.append("")
 
     header_block = "\n".join(header_lines).strip() + "\n\n---\n\n"
 
-    # Collect section text blocks (excluding bulky S_References)
-    sec_blocks: List[Tuple[str, str]] = []
+    # R8: Collect section text units — split ultra-long single sections (> part_char_budget) along paragraph boundaries
+    # and split giant individual paragraphs (> max_para_slice) preserving identical para_idx + exact char offset [offset a..b]!
+    max_para_slice = max(4000, min(20000, part_char_budget - 2000))
+    sec_units: List[Tuple[str, str]] = []
     total_body_chars = 0
+
+    def _format_para_entries(p: Dict[str, Any]) -> List[Tuple[int, str]]:
+        tags = []
+        if p.get("ocr_confidence") is not None:
+            tags.append(f"OCR conf={p['ocr_confidence']}")
+        if p.get("continues_next"):
+            tags.append("continues->next")
+        txt = p["text"]
+        if len(txt) <= max_para_slice:
+            tag_str = f" [{' | '.join(tags)}]" if tags else ""
+            return [(p["para_idx"], f"{p['anchor']}{tag_str}\n{txt}\n\n")]
+        # Slice giant single paragraph without loss or overlap, keeping exact para_idx & [offset a..b]
+        slices: List[Tuple[int, str]] = []
+        total_len = len(txt)
+        start = 0
+        slice_num = 0
+        while start < total_len:
+            end = min(total_len, start + max_para_slice)
+            if end < total_len:
+                # Prefer breaking at newline or sentence/space boundary near end
+                cut = max(txt.rfind("\n", start + max_para_slice // 2, end), txt.rfind(" ", start + max_para_slice // 2, end))
+                if cut > start:
+                    end = cut
+            slice_num += 1
+            stags = list(tags) + [f"offset {start}..{end}/{total_len}"]
+            if end < total_len:
+                stags.append("continues->next_slice")
+            piece = f"{p['anchor']} [{' | '.join(stags)}]\n{txt[start:end]}\n\n"
+            slices.append((p["para_idx"], piece))
+            start = end
+        return slices
+
     for d in docs:
         paras_by_sec: Dict[str, List[Dict[str, Any]]] = {}
         for p in d.get("paragraphs", []):
@@ -280,20 +321,45 @@ def build_reading_packets(
         for s in d.get("sections", []):
             if _is_reference_section(s):
                 continue
-            lines = [f"## [{d['doc_id']}] {s['sec_id']} — {s['heading']} (p.{s['page_start']}-{s['page_end']})", ""]
+            sec_hdr = f"## [{d['doc_id']}] {s['sec_id']} — {s['heading']} (p.{s['page_start']}-{s['page_end']})\n\n"
+            entries: List[Tuple[int, str]] = []
             for p in paras_by_sec.get(s["sec_id"], []):
-                tags = []
-                if p.get("ocr_confidence") is not None:
-                    tags.append(f"OCR conf={p['ocr_confidence']}")
-                if p.get("continues_next"):
-                    tags.append("continues->next")
-                tag_str = f" [{' | '.join(tags)}]" if tags else ""
-                lines.append(f"{p['anchor']}{tag_str}")
-                lines.append(p["text"])
-                lines.append("")
-            block_txt = "\n".join(lines)
-            sec_blocks.append((f"[{d['doc_id']}] {s['sec_id']} {s['heading']}", block_txt))
-            total_body_chars += len(block_txt)
+                entries.extend(_format_para_entries(p))
+
+            full_len = len(sec_hdr) + sum(len(e[1]) for e in entries)
+            if full_len <= part_char_budget:
+                block_txt = sec_hdr + "".join(e[1] for e in entries)
+                sec_units.append((f"[{d['doc_id']}] {s['sec_id']} {s['heading']}", block_txt))
+                total_body_chars += len(block_txt)
+            else:
+                # Split this single ultra-long section into sub-chunks along anchor-tagged paragraph slices
+                sub_chunks: List[Tuple[int, int, str]] = []
+                cur_pieces: List[str] = []
+                cur_len = len(sec_hdr)
+                p_lo: Optional[int] = None
+                p_hi: Optional[int] = None
+                for pidx, piece in entries:
+                    if cur_pieces and (cur_len + len(piece) > part_char_budget):
+                        sub_chunks.append((p_lo or pidx, p_hi or pidx, "".join(cur_pieces)))
+                        cur_pieces = []
+                        cur_len = len(sec_hdr)
+                        p_lo = None
+                    if p_lo is None:
+                        p_lo = pidx
+                    p_hi = pidx
+                    cur_pieces.append(piece)
+                    cur_len += len(piece)
+                if cur_pieces:
+                    sub_chunks.append((p_lo or 0, p_hi or 0, "".join(cur_pieces)))
+
+                n_sub = len(sub_chunks)
+                for si, (plo, phi, body) in enumerate(sub_chunks, start=1):
+                    cont_note = f" *(continued from part {si - 1}/{n_sub})*" if si > 1 else ""
+                    next_note = f"\n> *(section continues in next sub-part {si + 1}/{n_sub})*\n\n" if si < n_sub else ""
+                    shdr = f"## [{d['doc_id']}] {s['sec_id']} — {s['heading']} (p.{s['page_start']}-{s['page_end']}, slice {si}/{n_sub}, ¶{plo}-¶{phi}){cont_note}\n\n"
+                    block_txt = shdr + body + next_note
+                    sec_units.append((f"[{d['doc_id']}] {s['sec_id']} slice {si}/{n_sub} (¶{plo}-¶{phi})", block_txt))
+                    total_body_chars += len(block_txt)
 
     # Remove stale reading packets from earlier runs
     for old in work_dir.glob("reading_packet*.md"):
@@ -302,15 +368,15 @@ def build_reading_packets(
     written: List[Path] = []
     if total_body_chars <= single_packet_limit:
         p = work_dir / "reading_packet.md"
-        p.write_text(header_block + "\n".join(txt for _, txt in sec_blocks), encoding="utf-8")
+        p.write_text(header_block + "\n".join(txt for _, txt in sec_units), encoding="utf-8")
         written.append(p)
     else:
-        # Multi-part split cleanly along section boundaries
+        # Multi-part split cleanly within part_char_budget (no oversized single-section overflows!)
         parts: List[Tuple[List[str], List[str]]] = []
         cur_labels: List[str] = []
         cur_txts: List[str] = []
         cur_len = 0
-        for lbl, txt in sec_blocks:
+        for lbl, txt in sec_units:
             if cur_txts and (cur_len + len(txt) > part_char_budget):
                 parts.append((cur_labels, cur_txts))
                 cur_labels, cur_txts, cur_len = [], [], 0
@@ -320,13 +386,20 @@ def build_reading_packets(
         if cur_txts:
             parts.append((cur_labels, cur_txts))
 
-        idx_lines = [header_block.rstrip(), "", "## 2. Reading Packet Parts (Ultra-Long / Multi-Doc Mode)", ""]
+        idx_lines = [header_block.rstrip(), "", "## 2. Reading Packet Parts (Budget-Controlled Multi-Part Mode)", ""]
+        unread_summary = []
+        for d in docs:
+            if d.get("unread_pages") or d.get("ocr_skipped_due_to_budget"):
+                unread_summary.append(f"`[{d['doc_id']}]` unread_pages={d.get('unread_pages', [])}, ocr_skipped={d.get('ocr_skipped_due_to_budget', [])}")
+        if unread_summary:
+            idx_lines.append("- **UNREAD PAGES NOTICE:** " + "; ".join(unread_summary))
         for i, (lbls, txts) in enumerate(parts, start=1):
             pp = work_dir / f"reading_packet_part{i}.md"
             part_hdr = f"# Reading Packet Part {i}/{len(parts)} — `{plan.get('case_id', 'unknown_case')}`\n\n"
-            pp.write_text(part_hdr + "\n".join(txts), encoding="utf-8")
+            content = part_hdr + "\n".join(txts)
+            pp.write_text(content, encoding="utf-8")
             written.append(pp)
-            idx_lines.append(f"- **Part {i} (`{pp.name}`, {sum(len(t) for t in txts):,} chars):** {', '.join(lbls[:8])}")
+            idx_lines.append(f"- **Part {i}/{len(parts)} (`{pp.name}`, {len(content):,} chars actual):** {', '.join(lbls[:8])}")
         idx_path = work_dir / "reading_packet_index.md"
         idx_path.write_text("\n".join(idx_lines) + "\n", encoding="utf-8")
         written.insert(0, idx_path)
@@ -343,6 +416,10 @@ def main() -> int:
     parser.add_argument("--files", nargs="*", default=None, help="Optional explicit source file paths")
     parser.add_argument("--ocr", choices=["auto", "always", "never"], default="auto", help="OCR policy")
     parser.add_argument("--single-packet-limit", type=int, default=36000, help="Max body chars for single reading_packet.md")
+    parser.add_argument("--part-char-budget", type=int, default=26000, help="Target char budget per reading packet part")
+    parser.add_argument("--time-budget-s", type=float, default=240.0, help="Wall-clock preprocessing budget passed to parse_and_index.py")
+    parser.add_argument("--ocr-reserve-s", type=float, default=60.0, help="Stop new OCR pages when remaining preprocessing time <= reserve")
+    parser.add_argument("--emit-skeleton", action="store_true", help="Optionally emit empty draft_skeleton.json (disabled by default to avoid empty placeholder leakage)")
     args = parser.parse_args()
 
     work_dir = Path(args.work_dir)
@@ -360,11 +437,18 @@ def main() -> int:
         print(p1.stderr, file=sys.stderr)
         return p1.returncode
 
-    # Step 2: parse_and_index.py
-    pi_cmd = [sys.executable, str(SCRIPTS_DIR / "parse_and_index.py"), "--input-dir", args.input_dir, "--work-dir", str(work_dir), "--ocr", args.ocr]
+    # Step 2: parse_and_index.py (with R8 wall-clock budget guard so partial doc_index.json is always saved cleanly!)
+    pi_cmd = [
+        sys.executable, str(SCRIPTS_DIR / "parse_and_index.py"),
+        "--input-dir", args.input_dir, "--work-dir", str(work_dir),
+        "--ocr", args.ocr,
+        "--time-budget-s", str(args.time_budget_s),
+        "--ocr-reserve-s", str(args.ocr_reserve_s),
+    ]
     if args.files:
         pi_cmd += ["--files"] + list(args.files)
-    p2 = subprocess.run(pi_cmd, capture_output=True, text=True, timeout=300, check=False)
+    sub_timeout = int(max(90.0, args.time_budget_s + 45.0)) if args.time_budget_s > 0 else 600
+    p2 = subprocess.run(pi_cmd, capture_output=True, text=True, timeout=sub_timeout, check=False)
     if p2.returncode != 0:
         print(p2.stdout, file=sys.stderr)
         print(p2.stderr, file=sys.stderr)
@@ -373,13 +457,18 @@ def main() -> int:
     plan = common.load_json(work_dir / "case_plan.json")
     doc_index = common.load_json(work_dir / "doc_index.json")
 
-    checklist_path, skeleton_path = write_contract_artifacts(plan, work_dir)
-    packet_paths = build_reading_packets(plan, doc_index, work_dir, single_packet_limit=args.single_packet_limit)
+    checklist_path, skeleton_path = write_contract_artifacts(plan, work_dir, emit_skeleton=args.emit_skeleton)
+    packet_paths = build_reading_packets(
+        plan, doc_index, work_dir,
+        single_packet_limit=args.single_packet_limit,
+        part_char_budget=args.part_char_budget,
+    )
 
     # Compact, high-signal terminal summary (minimizes model turns & context waste)
     print(f"[prepare_case] READY | case_id={plan.get('case_id')} | lang={plan.get('target_output_language')}")
     print(f"  contract_checklist -> {checklist_path}")
-    print(f"  draft_skeleton     -> {skeleton_path} (structural reference ONLY; fill from real text)")
+    if skeleton_path:
+        print(f"  draft_skeleton     -> {skeleton_path} (structural reference ONLY; fill from real text)")
     print(f"  reading_packets ({len(packet_paths)}):")
     for pp in packet_paths:
         print(f"    - {pp} ({pp.stat().st_size:,} bytes)")

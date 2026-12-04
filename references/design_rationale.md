@@ -1,51 +1,36 @@
-# Design Rationale, Innovation Evidence & Verification Boundaries
+# Design Rationale, Capability Boundaries & Evaluation Methodology (v3.0)
 
-## 1. Failure-Mode Diagnosis of Base Agents on Real Scientific Papers
+## 1. Failure-Mode Diagnosis of Unassisted Reading Pipelines
 
-When an unassisted base Agent reads real scientific PDFs under strict turn/time budgets (64 requests / 900s / 16k tokens), five recurring failure modes degrade reliability and reuse:
+When an unassisted Agent summarizes real scientific PDFs under strict request/time/token budgets (64 requests / 900 s / 16,384 tokens per response), six concrete failure modes recur:
 
-| Failure Mode | Typical Base-Agent Behavior | How This Skill Eliminates It |
+| Failure Mode | Typical Unassisted Behavior | How This Skill Addresses It |
 |---|---|---|
-| **1. Structure Collapse (对不上)** | Applies a generic 4-part summary template, dropping custom sections (*Ablation*, *Error Analysis*, *Theoretical Analysis*, *Appendix*) and erasing section-to-section logic. | `parse_and_index.py` extracts the paper's native section tree (combining PDF font/boldness geometry, numbered/Chinese/unnumbered heading detectors, and embedded PDF TOC) and outputs section-ordered chunks; `verify_notes.py` scores coverage & order monotonicity. |
-| **2. Premise Amnesia (留得住)** | Records headline metrics ("+4.8% F1") without dataset split, sample size $N$, experimental conditions, assumptions, or limitations; silently ignores unreported details. | Condition-bound finding triplets require explicit `preconditions` and `validity_boundary`; `query_index.py --check-unreported` verifies absence across the full corpus with logged search probes. |
-| **3. Anchor & Page Drift (找得回)** | Cites rough section names or hallucinated page numbers (frequently confusing printed journal page `415` with PDF page `4`), paraphrases quotes, or misreads double-column text. | Zonal XY-cut multi-column parsing + dual page tracking (`pdf_page` vs `printed_page`) + pre-tagged chunk headers `[doc] p.X §S ¶P` + deterministic 4-tier quote/ellipsis & numeric verifier with automatic relocation hints. |
-| **4. Non-Reusable Prose Walls (用得上)** | Outputs one-off prose with duplicated terms/abbreviations (`LLM` vs `Large Language Model`), incompatible with cross-paper comparison or strict `case.json` contracts. | Strict-schema-aware contract inspector (`inspect_case.py`), canonicalized Knowledge Points deduplication check, and zero-drift deterministic export to Obsidian Markdown, CSV Paper Card, and searchable JSONL (`render_notes.py`). |
-| **5. Fragility on Hard PDFs & Budgets** | Crashes or hallucinates on scanned PDFs, encrypted files, garbled math fonts, misleading metadata labels, or 60+ page papers. | Auto-OCR fallback with confidence tagging, explicit encryption/garbled refusal & takeover rules, automatic label-vs-content mismatch checks, early checkpointing, and compact BM25/regex querying. |
+| **1. Structure Collapse & Fake Sections (对不上)** | Flattens custom sections into a generic summary, or misclassifies figure-panel labels / Table-of-Contents lines as top-level sections. | `parse_and_index.py` extracts each paper's native section tree with layout-geometry figure-panel suppression & TOC filtering (logging filtered items); `verify_notes.py` audits per-document coverage & order across all indexed docs. |
+| **2. Semantic Inversion & Premise Amnesia (留得住)** | Flips effect direction, swaps treatment/control groups, drops SI prefixes (`mW`→`W`), or omits experimental regimes (`dry N2`, `298 K`, `pH = 0`) while still quoting verbatim text from the right page. | Mandatory per-finding blind reread checklist `(subject, comparator, metric, unit, direction, conditions)` + `verify_notes.py` rule-based semantic audit (token-boundary units, directional polarity, control swaps, mandatory regime preconditions) + `query_index.py --check-unreported`. |
+| **3. Broken Tables & Anchor Drift (找得回)** | Borderless 3-line academic tables get column-clipped or word-sliced by generic PDF table extractors; quotes drift across pages/paragraphs or confuse `printed_page` with `pdf_page`. | Quality-gated table extraction with span-intact X/Y visual table reconstruction & multi-level header preservation (`reconstructed_multilevel_verify_raw` / `degraded_verify_raw_page` notices); strict declared `para_idx` check with auto-relocation hints. |
+| **4. Stale Verification / Rendered Drift** | Re-uses an old `verification_report.json` or stale Markdown after editing `result.json`, publishing outdated metrics. | Cryptographic SHA-256 binding: `verify_notes.py` stamps `case_id` + `result_sha256`; `render_notes.py` rejects mismatched reports (and never reads a default report on draft renders); `--verify-rendered` checks rendered Markdown frontmatter, CSV, JSONL, and real binary PDF/PNG previews. |
+| **5. Partial Contract Validation & False Coverage** | Truncates array checks, skips `null` type errors, counts empty dimension keys as covered, or marks contract-omitted fields as paper `"not_reported"`. | Full recursive contract validation (no silent 50-item truncation, strict `null` check, explicit unvalidated-boundary reporting), non-empty 6-dimension audit, and contract-aware renderer labels (`— (not requested by output_contract)`). |
+| **6. Ultra-Long Single Sections & OCR Timeouts** | Overflows context on a 60k-char single section or loses all work when a subprocess times out mid-OCR. | `prepare_case.py` splits long sections by anchor-tagged paragraphs (and giant paragraphs by `[offset a..b]` preserving `para_idx`); `parse_and_index.py` enforces `--time-budget-s` / `--ocr-reserve-s 60` to stop new OCR cleanly and save readable partial `doc_index.json` + `unread_pages`. |
 
 ---
 
-## 2. Explicit Capability Boundaries (Machine-Verified vs. Human-Reviewed)
+## 2. Explicit Capability Boundaries (Machine-Audited vs. Human-Reviewed)
 
-A trustworthy scientific reading Skill must state clearly what automation proves versus what requires expert judgment:
-
-- **Programmatically Verified by `verify_notes.py` (`machine_verified`):**
-  - JSON syntax, `case_id` match, `output_contract` required keys/types/enums, `additionalProperties: false` safety, and companion file presence.
-  - Native section coverage ratio and section-order monotonicity against the extracted section tree.
-  - Anchor coordinate existence (`doc_id`, `pdf_page` bounds, `para_idx` existence and page consistency).
-  - 4-tier verbatim quote matching (exact, ligature/hyphen/whitespace-normalized, ordered `...` ellipsis-bridged, compact alphanumeric) plus automatic whole-document relocation on miss.
-  - Numeric token grounding against cited paragraph/page source text (including `4,500` <-> `4500` and `94.2%` <-> `0.942`).
-  - Canonical term / alias deduplication across `knowledge_points`.
-  - Consistency between document extraction status (encrypted/OCR/label mismatch) and reported `status`/`uncertainty`.
-
-- **Requires Human Domain Review (`needs_human_review`):**
-  - Correctness of low-confidence OCR spans (`ocr_confidence < 75`) and garbled math/chemical structures where glyph encoding is damaged.
-  - Reading exact numerical values embedded purely in raster charts/plots without table or prose equivalents.
-  - Evaluating methodological rigor, hidden statistical flaws, or adjudicating genuine contradictions reported inside the paper itself.
+- **Programmatically Audited (`verify_notes.py`):**
+  - Full recursive `output_contract` compliance (`case_id`, required/nested fields, strict `null`, enums, `additionalProperties: false`, explicit reporting of unsupported JSON Schema keywords or depth limits).
+  - Per-document native section coverage and order monotonicity across all indexed documents.
+  - Strict anchor coordinate existence (`doc_id`, `pdf_page`, exact declared `para_idx` with auto-relocation hints) and 4-tier literal quote text-hit matching (reporting `None`/`N/A` on zero denominators).
+  - Rule-based per-finding semantic audit (token-boundary units, explicit bilingual UP/DOWN polarity conflicts, comparative control/treatment swaps, dropped experimental conditions).
+  - Numeric token grounding, non-empty 6-dimension coverage, canonical term/alias deduplication, SHA-256 report-to-Markdown binding, and binary PDF/PNG Office preview validation.
+- **Requires Agent Reread / Human Domain Review (`needs_human_review`):**
+  - Subtle domain semantics, implicit negations, and complex causal nuances beyond rule-based checks.
+  - **ALL OCR-derived items:** mandatory page-image inspection when `ocr_confidence < 80`, AND visual confirmation of critical numbers/units even when `ocr_confidence >= 80`.
+  - Multi-level/spanned or degraded PDF tables (`verify_raw_page`), garbled math/chemical structures, figure-only plotted values, and genuine internal paper contradictions.
 
 ---
 
-## 3. Reproducible Self-Test & Fair-Comparison Benchmark Methodology (v2.0)
+## 3. Reproducible Self-Test & Isolated Benchmark Methodology (v3.0)
 
-This Skill ships with BOTH:
-1. A standalone **15-scenario regression & edge-case suite (`tests/run_self_tests.py`)** covering two-column XY-cut PDF reading order, dual printed-vs-PDF page numbering, running header stripping, scanned PDF detection & Tesseract OCR, encrypted PDF safe refusal, garbled CID/math warning, label-vs-content mismatch alerts, strict `additionalProperties: false` & deep nested `output_contract` enforcement, ligature/hyphen/ellipsis/page-range/table-pipe quote matching, drifted-quote auto-relocation, numeric mismatch detection, section order & duplicate KP collision detection, vector-figure tick-label noise folding, one-shot `prepare_case.py` unified reading packets, and multi-format rendering.
-2. A **fair side-by-side local evaluation harness (`benchmarks/eval_notes_benchmark.py` + `benchmarks/public_selfcheck_cases.json`)** (strictly a public synthetic self-evaluation set — never official hidden cases or invented platform scores).
-
-### Key Efficiency & Reliability Improvements in v2.0
-- **One-Shot Preparation (`prepare_case.py`):** Compresses case inspection, deep recursive contract scaffolding, dual-backend parsing, three-line table Markdown reconstruction, vector-figure noise folding, and budget-adaptive reading packet compilation into **1 tool call**, cutting typical agent turns from 25–35 down to **8–14 turns**.
-- **Page-Level Dual-Backend Arbitration:** On garbled or low-density PDF pages, cross-checks Poppler `pdftotext` before triggering `tesseract` OCR, maximizing clean text fidelity on tricky scientific PDF fonts.
-- **Academic Three-Line Table Reconstruction:** Automatically applies `vertical_strategy="text", horizontal_strategy="lines"` on pages containing table captions when bordered detection misses borderless academic tables, preserving full Markdown rows rather than truncating after 12 rows.
-- **Zero-False-Positive Scientific Verifier (`verify_notes.py` v2):** Supports page ranges (`p.2-3`), cross-paragraph windows, and table-pipe normalization while adding deep recursive contract validation, 6-dimension scientific coverage auditing, and finding-to-precondition binding checks.
-
-To evaluate gains fairly against a base Agent on any paper set:
-1. Supply identical raw input files, identical `case.json` / `task.md`, identical model, and identical request/time/token budgets to both the base Agent and the Skill-equipped Agent.
-2. Run `benchmarks/eval_notes_benchmark.py --index doc_index.json --plan case_plan.json --candidate skill=... --candidate baseline=...` to compare 7 objective metrics under identical ground truth.
+1. **Standalone 20-Scenario Regression Suite (`tests/run_self_tests.py`):** Explicitly separates `PASS`, `FAIL`, and `SKIP` (never counting skipped tests as passed), prints active PDF/OCR backends, flags single-page Markdown fallback explicitly, executes all 3 public synthetic cases in `benchmarks/public_selfcheck_cases.json`, and tests every R2–R8 safeguard.
+2. **Isolated-Directory Local Diagnostic Scorer (`benchmarks/eval_notes_benchmark.py`):** Evaluates candidate outputs on identical `doc_index.json` and `case_plan.json` while **enforcing isolated per-candidate output directories** (rejecting shared output directories so no candidate can borrow another candidate's companion files) and handling `None`/`N/A` rates honestly. Local diagnostic indices are strictly for local engineering diagnostics and must never be equated to official platform scores.

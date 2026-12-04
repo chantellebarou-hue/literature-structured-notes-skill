@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""Stage 6: Deterministic multi-format renderer for verified structured literature notes.
+"""Stage 6 (v3.0): Cryptographically-bound, contract-aware multi-format renderer.
 
-Converts a verified result.json (+ optional doc_index.json and verification_report.json)
-into reusable, searchable, comparison-ready artifacts with zero LLM transcription drift:
-  - Structured Markdown Notes (Obsidian/Logseq/Notion-compatible YAML frontmatter + tables + anchors)
-  - Paper Card CSV (for multi-paper side-by-side comparison)
-  - Searchable Knowledge Points JSONL (for downstream retrieval / RAG / writing reuse)
+Converts result.json (+ optional doc_index.json, case_plan.json, and verification_report.json)
+into reusable Markdown, Paper Card CSV, and Knowledge Points JSONL.
+
+Key R4 & R6 guarantees:
+  - Never trusts a stale/mismatched verification_report.json: checks both case_id and
+    exact SHA-256 of result.json bytes before emitting verified rates (writes 'stale_or_unverified'
+    otherwise, and never loads an unrequested default report during draft renders).
+  - Contract-aware missing-field label: distinguishes fields omitted by a custom output_contract
+    ('— (not in contract)') from scientific details genuinely absent from the paper ('not_reported').
 """
 
 from __future__ import annotations
@@ -15,7 +19,7 @@ import csv
 import json
 import sys
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -49,7 +53,6 @@ def _escape_md_cell(val: Any, max_len: int = 400) -> str:
 
 
 def _format_evidence_ref(ev: Any) -> str:
-    """Format an anchor/evidence dict, list, or string compactly."""
     if not ev:
         return "—"
     if isinstance(ev, str):
@@ -89,17 +92,77 @@ def _extract_quote(item: Dict[str, Any]) -> str:
     return ""
 
 
+def _validate_report_binding(
+    ver_report: Optional[Dict[str, Any]],
+    case_id: str,
+    result_sha256: str,
+) -> Tuple[Optional[Dict[str, Any]], str]:
+    """Return (valid_report_or_None, status_label) enforcing exact case_id + result_sha256 binding."""
+    if not ver_report:
+        return None, "unverified_draft"
+    rep_cid = str(ver_report.get("case_id", ""))
+    rep_sha = str(ver_report.get("result_sha256", ""))
+    if not rep_sha or rep_sha != result_sha256 or (rep_cid and rep_cid != case_id):
+        return None, f"stale_report_rejected(report_sha={rep_sha[:12] or 'missing'}, result_sha={result_sha256[:12]})"
+    return ver_report, ("verified" if ver_report.get("passed") else "verification_failed")
+
+
+def _missing_field_label(field_keys: List[str], contract_keys: Optional[Set[str]]) -> str:
+    """R6: Never label a field 'not_reported' (in paper) if a custom contract simply didn't request that key."""
+    if contract_keys is not None and not any(k in contract_keys for k in field_keys):
+        return "— (not requested by output_contract)"
+    return "not_reported"
+
+
+def _fmt_metric_fm(val: Any) -> str:
+    if val is None:
+        return "N/A"
+    return str(val)
+
+
+def _extract_contract_keys(case_plan: Optional[Dict[str, Any]]) -> Optional[Set[str]]:
+    """Return allowed key set ONLY when output_contract explicitly defines a custom/strict schema."""
+    if not case_plan or not isinstance(case_plan.get("output_contract"), dict):
+        return None
+    oc = case_plan["output_contract"]
+    raw_c = oc.get("raw_contract") if isinstance(oc.get("raw_contract"), dict) else oc
+    rs = None
+    for nk in ("result_json", "result_schema", "schema", "json_schema", "result"):
+        if isinstance(raw_c.get(nk), dict) and ("properties" in raw_c[nk] or "required" in raw_c[nk]):
+            rs = raw_c[nk]
+            break
+    if rs is None and ("properties" in raw_c or "required" in raw_c):
+        rs = raw_c
+    strict_ap = bool(oc.get("strict_additional_properties")) or bool(isinstance(rs, dict) and rs.get("additionalProperties") is False)
+    req_list = list(oc.get("required_fields") or [])
+    if isinstance(rs, dict) and isinstance(rs.get("required"), list):
+        req_list.extend(rs["required"])
+    keys = set(req_list) | set(oc.get("optional_fields") or []) | set((oc.get("field_types") or {}).keys())
+    if isinstance(rs, dict) and isinstance(rs.get("properties"), dict):
+        keys |= set(rs["properties"].keys())
+    if strict_ap or (keys and "paper_card" not in keys):
+        return keys
+    return None
+
+
 def render_markdown(
     result: Dict[str, Any],
+    result_sha256: str,
     doc_index: Optional[Dict[str, Any]] = None,
     ver_report: Optional[Dict[str, Any]] = None,
+    case_plan: Optional[Dict[str, Any]] = None,
 ) -> str:
-    """Render structured, Obsidian-friendly Markdown notes from verified result.json."""
-    case_id = result.get("case_id", "unknown_case")
-    status = result.get("status", "unknown")
+    """Render structured, cryptographically-bound Markdown notes from result.json."""
+    case_id = str(result.get("case_id", "unknown_case"))
+    status = str(result.get("status", "unknown"))
     card = result.get("paper_card") if isinstance(result.get("paper_card"), dict) else {}
     meta = result.get("metadata") if isinstance(result.get("metadata"), dict) else {}
     doc0 = (doc_index or {}).get("documents", [{}])[0] if (doc_index and doc_index.get("documents")) else {}
+
+    contract_keys = _extract_contract_keys(case_plan)
+
+    bound_report, ver_status = _validate_report_binding(ver_report, case_id, result_sha256)
+    vm = (bound_report or {}).get("summary_metrics", {})
 
     title = (
         _first_present(card, ["title", "paper_title"])
@@ -108,34 +171,57 @@ def render_markdown(
         or doc0.get("detected_title")
         or f"Structured Reading Notes ({case_id})"
     )
-    authors = _first_present(card, ["authors"]) or _first_present(meta, ["authors"]) or _first_present(result, ["authors"]) or "not_reported"
-    year = _first_present(card, ["year", "publication_year"]) or _first_present(meta, ["year"]) or _first_present(result, ["year"]) or "not_reported"
-    venue = _first_present(card, ["venue", "journal"]) or _first_present(meta, ["venue"]) or _first_present(result, ["venue"]) or "not_reported"
+    authors = _first_present(card, ["authors"]) or _first_present(meta, ["authors"]) or _first_present(result, ["authors"]) or _missing_field_label(["authors", "paper_card"], contract_keys)
+    year = _first_present(card, ["year", "publication_year"]) or _first_present(meta, ["year"]) or _first_present(result, ["year"]) or _missing_field_label(["year", "paper_card"], contract_keys)
+    venue = _first_present(card, ["venue", "journal"]) or _first_present(meta, ["venue"]) or _first_present(result, ["venue"]) or _missing_field_label(["venue", "paper_card"], contract_keys)
 
-    vm = (ver_report or {}).get("summary_metrics", {})
+    anc_fm = _fmt_metric_fm(vm.get("anchor_valid_rate")) if bound_report else "unverified"
+    q_fm = _fmt_metric_fm(vm.get("quote_verified_rate")) if bound_report else "unverified"
+
     lines: List[str] = [
         "---",
-        f"case_id: {json.dumps(str(case_id), ensure_ascii=False)}",
+        f"case_id: {json.dumps(case_id, ensure_ascii=False)}",
+        f"result_sha256: {json.dumps(result_sha256, ensure_ascii=False)}",
         f"title: {json.dumps(str(title), ensure_ascii=False)}",
-        f"status: {json.dumps(str(status), ensure_ascii=False)}",
+        f"status: {json.dumps(status, ensure_ascii=False)}",
+        f"verification_status: {json.dumps(ver_status, ensure_ascii=False)}",
         f"year: {json.dumps(str(year), ensure_ascii=False)}",
         f"venue: {json.dumps(str(venue), ensure_ascii=False)}",
-        f"anchor_valid_rate: {vm.get('anchor_valid_rate', 'unverified')}",
-        f"quote_verified_rate: {vm.get('quote_verified_rate', 'unverified')}",
+        f"anchor_valid_rate: {anc_fm}",
+        f"quote_verified_rate: {q_fm}",
         "---",
         "",
         f"# {title}",
         "",
-        f"> **Case ID:** `{case_id}` | **Status:** `{status}` | **Authors:** {_escape_md_cell(authors, 160)} | **Year / Venue:** {year} / {venue}",
+        f"> **Case ID:** `{case_id}` | **Status:** `{status}` | **Verification:** `{ver_status}` | **Authors:** {_escape_md_cell(authors, 160)} | **Year / Venue:** {year} / {venue}",
         "",
     ]
 
-    # Executive Summary if provided
-    exec_sum = _first_present(result, ["executive_summary", "summary", "abstract_summary"])
+    exec_sum = _first_present(result, ["executive_summary", "summary", "abstract_summary", "answer"])
     if isinstance(exec_sum, str) and exec_sum.strip():
         lines.extend(["## 1. Executive Summary", "", exec_sum.strip(), ""])
 
-    # Comparable Paper Card (6 core dimensions)
+    multi_cards = _first_present(result, ["paper_cards", "papers", "documents_summary"], [])
+    if isinstance(multi_cards, list) and len(multi_cards) >= 2 and all(isinstance(x, dict) for x in multi_cards):
+        lines.extend([
+            "## 2. Multi-Paper Comparison Matrix (Comparable Fields)",
+            "",
+            "| Paper / Doc | Research Question | Data & Materials | Method & Preconditions | Key Findings | Limitations |",
+            "|---|---|---|---|---|---|",
+        ])
+        for mc in multi_cards:
+            p_title = _first_present(mc, ["title", "doc_id", "paper_id", "name"], "Paper")
+            rq = _first_present(mc, ["research_question", "research_problem"], _missing_field_label(["research_question"], contract_keys))
+            dm = _first_present(mc, ["data_and_materials", "datasets", "data"], _missing_field_label(["data_and_materials"], contract_keys))
+            mt = _first_present(mc, ["method_and_conditions", "methodology", "methods"], _missing_field_label(["method_and_conditions"], contract_keys))
+            kf = _first_present(mc, ["key_findings_summary", "key_findings", "main_findings"], _missing_field_label(["key_findings_summary"], contract_keys))
+            lm = _first_present(mc, ["limitations_and_boundaries", "limitations"], _missing_field_label(["limitations_and_boundaries"], contract_keys))
+            lines.append(
+                f"| **{_escape_md_cell(p_title, 90)}** | {_escape_md_cell(rq, 200)} | {_escape_md_cell(dm, 180)} | "
+                f"{_escape_md_cell(mt, 200)} | {_escape_md_cell(kf, 220)} | {_escape_md_cell(lm, 180)} |"
+            )
+        lines.append("")
+
     card_src = card if card else result
     lines.extend([
         "## 2. Structured Paper Card (Comparable Fields)",
@@ -157,14 +243,17 @@ def render_markdown(
             content = _first_present(val, ["summary", "description", "statement", "text", "value"], val)
             anc = _format_evidence_ref(_first_present(val, ["anchors", "evidence", "anchor", "source"]))
             vmode = val.get("verification_mode") or val.get("epistemic_status") or "source_grounded"
-        else:
-            content = val if val is not None else "not_reported"
+        elif val is not None:
+            content = val
             anc = "—"
-            vmode = "not_reported" if val is None else "source_grounded"
+            vmode = "source_grounded"
+        else:
+            content = _missing_field_label(keys + ["paper_card"], contract_keys)
+            anc = "—"
+            vmode = "not_in_contract" if "not requested" in str(content) else "not_reported"
         lines.append(f"| **{label}** | {_escape_md_cell(content, 450)} | `{_escape_md_cell(anc, 120)}` | `{vmode}` |")
     lines.append("")
 
-    # Section-Aligned Summaries (Native Order)
     sections = _first_present(result, ["sections", "section_summaries", "section_notes", "chapter_summaries"], [])
     if isinstance(sections, list) and sections:
         lines.extend(["## 3. Section-Aligned Notes (Original Paper Skeleton)", ""])
@@ -173,9 +262,7 @@ def render_markdown(
                 continue
             sid = sec.get("sec_id") or sec.get("section_id") or ""
             hd = sec.get("heading") or sec.get("title") or sec.get("section") or sid or "Section"
-            pages = sec.get("pages") or (
-                f"p.{sec['page_start']}-{sec['page_end']}" if sec.get("page_start") else ""
-            )
+            pages = sec.get("pages") or (f"p.{sec['page_start']}-{sec['page_end']}" if sec.get("page_start") else "")
             lines.append(f"### {sid} {hd} {f'({pages})' if pages else ''}".strip())
             lines.append("")
             for field_label, fkeys in [
@@ -202,7 +289,6 @@ def render_markdown(
                 lines.append(f'- **Verbatim Quote:** "{q}"')
             lines.append("")
 
-    # Condition-Bound Key Findings Ledger
     findings = _first_present(result, ["key_findings", "findings", "claims"], [])
     if isinstance(findings, list) and findings:
         lines.extend([
@@ -227,7 +313,6 @@ def render_markdown(
             )
         lines.append("")
 
-    # Canonicalized Knowledge Points & Glossary
     kps = _first_present(result, ["knowledge_points", "glossary", "concepts", "terms"], [])
     if isinstance(kps, list) and kps:
         lines.extend([
@@ -251,7 +336,6 @@ def render_markdown(
             )
         lines.append("")
 
-    # Unreported Items, Conflicts, and Uncertainty Audit
     unreported = _first_present(result, ["unreported_items", "not_reported"], [])
     conflicts = _first_present(result, ["conflicts", "discrepancies"], [])
     uncertainty = _first_present(result, ["uncertainty", "uncertainties"], [])
@@ -280,10 +364,10 @@ def render_markdown(
     if conflicts:
         for c in conflicts if isinstance(conflicts, list) else [conflicts]:
             if isinstance(c, dict):
-                cid = c.get("conflict_id") or c.get("id") or "Conflict"
+                cid_c = c.get("conflict_id") or c.get("id") or "Conflict"
                 desc = c.get("description") or c.get("summary") or str(c)
                 res_st = c.get("resolution_status") or "unresolved"
-                lines.append(f"- **{cid}** (`{res_st}`): {desc}")
+                lines.append(f"- **{cid_c}** (`{res_st}`): {desc}")
                 for pos in c.get("positions") or []:
                     if isinstance(pos, dict):
                         anc_s = _format_evidence_ref(pos.get("anchor"))
@@ -315,36 +399,46 @@ def render_markdown(
         lines.append("- None reported.")
     lines.append("")
 
-    # Verification Audit Summary
-    if ver_report:
+    lines.extend(["## 7. Automated Verification Summary", ""])
+    if bound_report:
         lines.extend([
-            "## 7. Automated Verification Summary",
+            f"- **Bound Result SHA-256:** `{result_sha256}`",
+            f"- **Verifier Passed:** `{bound_report.get('passed')}`",
+            f"- **Contract OK / Semantic Audit OK:** `{vm.get('contract_ok')}` / `{vm.get('semantic_audit_passed')}`",
+            f"- **Valid Anchors:** `{_fmt_metric_fm(vm.get('anchor_valid_rate'))}` ({vm.get('total_anchors')} total)",
+            f"- **Quote Text Hits (literal text match only):** `{_fmt_metric_fm(vm.get('quote_verified_rate'))}` ({vm.get('total_quotes')} total)",
+            f"- **Numeric Grounding Rate:** `{_fmt_metric_fm(vm.get('numeric_grounding_rate'))}` ({vm.get('numbers_checked')} checked)",
+            f"- **Section Coverage / Order Fidelity:** `{_fmt_metric_fm(vm.get('section_coverage_rate'))}` / `{_fmt_metric_fm(vm.get('section_order_fidelity'))}`",
             "",
-            f"- **Verifier Passed:** `{ver_report.get('passed')}`",
-            f"- **Contract OK:** `{vm.get('contract_ok')}`",
-            f"- **Valid Anchors:** `{vm.get('anchor_valid_rate')}` ({vm.get('total_anchors')} total)",
-            f"- **Verified Verbatim Quotes:** `{vm.get('quote_verified_rate')}` ({vm.get('total_quotes')} total)",
-            f"- **Numeric Grounding Rate:** `{vm.get('numeric_grounding_rate')}` ({vm.get('numbers_checked')} checked)",
-            f"- **Section Coverage / Order Fidelity:** `{vm.get('section_coverage_rate')}` / `{vm.get('section_order_fidelity')}`",
+        ])
+    else:
+        lines.extend([
+            f"- **Verification Status:** `{ver_status}` (run `verify_notes.py --strict` and re-render with `--report` to bind verified metrics).",
             "",
         ])
 
     return "\n".join(lines).strip() + "\n"
 
 
-def export_paper_card_csv(result: Dict[str, Any], csv_path: Path, doc_index: Optional[Dict[str, Any]] = None) -> None:
-    """Write a single standardized comparison row to CSV."""
+def export_paper_card_csv(
+    result: Dict[str, Any],
+    csv_path: Path,
+    doc_index: Optional[Dict[str, Any]] = None,
+    case_plan: Optional[Dict[str, Any]] = None,
+) -> None:
     card = result.get("paper_card") if isinstance(result.get("paper_card"), dict) else result
     meta = result.get("metadata") if isinstance(result.get("metadata"), dict) else {}
     doc0 = (doc_index or {}).get("documents", [{}])[0] if (doc_index and doc_index.get("documents")) else {}
 
-    def _flat(val: Any) -> str:
+    contract_keys = _extract_contract_keys(case_plan)
+
+    def _flat(val: Any, keys: List[str]) -> str:
         if val is None:
-            return "not_reported"
+            return _missing_field_label(keys + ["paper_card"], contract_keys)
         if isinstance(val, dict):
             return common.collapse_whitespace(str(_first_present(val, ["summary", "description", "statement", "text"], json.dumps(val, ensure_ascii=False))))
         if isinstance(val, list):
-            return "; ".join(_flat(x) for x in val[:8])
+            return "; ".join(_flat(x, keys) for x in val[:8])
         return common.collapse_whitespace(str(val))
 
     columns = [
@@ -353,34 +447,46 @@ def export_paper_card_csv(result: Dict[str, Any], csv_path: Path, doc_index: Opt
         "key_findings", "conclusions", "limitations_and_boundaries",
         "unreported_items", "conflicts", "uncertainty",
     ]
-    row = {
-        "case_id": result.get("case_id", ""),
-        "status": result.get("status", ""),
-        "title": _flat(_first_present(card, ["title", "paper_title"]) or _first_present(meta, ["title"]) or doc0.get("detected_title")),
-        "authors": _flat(_first_present(card, ["authors"]) or _first_present(meta, ["authors"])),
-        "year": _flat(_first_present(card, ["year", "publication_year"]) or _first_present(meta, ["year"])),
-        "venue": _flat(_first_present(card, ["venue", "journal"]) or _first_present(meta, ["venue"])),
-        "language": _flat(_first_present(card, ["language"]) or doc0.get("language_stats", {}).get("primary_language")),
-        "research_question": _flat(_first_present(card, ["research_question", "research_problem"])),
-        "data_and_materials": _flat(_first_present(card, ["data_and_materials", "datasets", "data"])),
-        "method_and_conditions": _flat(_first_present(card, ["method_and_conditions", "methodology", "methods"])),
-        "key_findings": _flat(_first_present(result, ["key_findings", "findings"]) or _first_present(card, ["key_findings_summary"])),
-        "conclusions": _flat(_first_present(card, ["conclusions", "conclusion"])),
-        "limitations_and_boundaries": _flat(_first_present(card, ["limitations_and_boundaries", "limitations"])),
-        "unreported_items": _flat(_first_present(result, ["unreported_items", "not_reported"])),
-        "conflicts": _flat(_first_present(result, ["conflicts", "discrepancies"])),
-        "uncertainty": _flat(_first_present(result, ["uncertainty", "uncertainties"])),
-    }
+
+    def _make_row(src_card: Dict[str, Any], fallback_doc: Dict[str, Any]) -> Dict[str, Any]:
+        return {
+            "case_id": result.get("case_id", ""),
+            "status": src_card.get("status") or result.get("status", ""),
+            "title": _flat(_first_present(src_card, ["title", "paper_title"]) or _first_present(meta, ["title"]) or fallback_doc.get("detected_title"), ["title"]),
+            "authors": _flat(_first_present(src_card, ["authors"]) or _first_present(meta, ["authors"]), ["authors"]),
+            "year": _flat(_first_present(src_card, ["year", "publication_year"]) or _first_present(meta, ["year"]), ["year"]),
+            "venue": _flat(_first_present(src_card, ["venue", "journal"]) or _first_present(meta, ["venue"]), ["venue"]),
+            "language": _flat(_first_present(src_card, ["language"]) or fallback_doc.get("language_stats", {}).get("primary_language"), ["language"]),
+            "research_question": _flat(_first_present(src_card, ["research_question", "research_problem"]), ["research_question"]),
+            "data_and_materials": _flat(_first_present(src_card, ["data_and_materials", "datasets", "data"]), ["data_and_materials"]),
+            "method_and_conditions": _flat(_first_present(src_card, ["method_and_conditions", "methodology", "methods"]), ["method_and_conditions"]),
+            "key_findings": _flat(_first_present(src_card, ["key_findings_summary", "key_findings", "findings"]) or _first_present(result, ["key_findings", "findings"]), ["key_findings"]),
+            "conclusions": _flat(_first_present(src_card, ["conclusions", "conclusion"]), ["conclusions"]),
+            "limitations_and_boundaries": _flat(_first_present(src_card, ["limitations_and_boundaries", "limitations"]), ["limitations_and_boundaries"]),
+            "unreported_items": _flat(_first_present(src_card, ["unreported_items"]) or _first_present(result, ["unreported_items", "not_reported"]), ["unreported_items"]),
+            "conflicts": _flat(_first_present(src_card, ["conflicts"]) or _first_present(result, ["conflicts", "discrepancies"]), ["conflicts"]),
+            "uncertainty": _flat(_first_present(src_card, ["uncertainty"]) or _first_present(result, ["uncertainty", "uncertainties"]), ["uncertainty"]),
+        }
+
+    multi_cards = _first_present(result, ["paper_cards", "papers"], [])
+    docs_list = (doc_index or {}).get("documents", [])
+    rows_to_write: List[Dict[str, Any]] = []
+    if isinstance(multi_cards, list) and len(multi_cards) >= 2 and all(isinstance(x, dict) for x in multi_cards):
+        for i, mc in enumerate(multi_cards):
+            d_fb = docs_list[i] if i < len(docs_list) else doc0
+            rows_to_write.append(_make_row(mc, d_fb))
+    else:
+        rows_to_write.append(_make_row(card, doc0))
 
     csv_path.parent.mkdir(parents=True, exist_ok=True)
     with csv_path.open("w", encoding="utf-8", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=columns)
         writer.writeheader()
-        writer.writerow(row)
+        for r in rows_to_write:
+            writer.writerow(r)
 
 
 def export_knowledge_jsonl(result: Dict[str, Any], jsonl_path: Path) -> int:
-    """Export searchable knowledge points and findings into line-delimited JSON."""
     case_id = result.get("case_id", "unknown_case")
     records: List[Dict[str, Any]] = []
 
@@ -425,10 +531,11 @@ def export_knowledge_jsonl(result: Dict[str, Any], jsonl_path: Path) -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Render reusable Markdown, CSV, and JSONL notes from verified result.json.")
-    parser.add_argument("--result", default="/app/output/result.json", help="Path to verified result.json")
+    parser = argparse.ArgumentParser(description="Render cryptographically-bound Markdown, CSV, and JSONL notes from result.json.")
+    parser.add_argument("--result", default="/app/output/result.json", help="Path to result.json")
     parser.add_argument("--index", default="/app/work/doc_index.json", help="Optional path to doc_index.json")
-    parser.add_argument("--report", default="/app/work/verification_report.json", help="Optional path to verification_report.json")
+    parser.add_argument("--plan", default="/app/work/case_plan.json", help="Optional path to case_plan.json (contract-aware labels)")
+    parser.add_argument("--report", default=None, help="Explicit path to verification_report.json (omitted during draft render to prevent reading stale reports)")
     parser.add_argument("--md-out", default="/app/output/structured_notes.md", help="Output Markdown notes path (pass 'none' to skip)")
     parser.add_argument("--csv-out", default=None, help="Optional Paper Card CSV output path")
     parser.add_argument("--jsonl-out", default=None, help="Optional searchable Knowledge Points JSONL output path")
@@ -439,20 +546,27 @@ def main() -> int:
         print(f"ERROR: result.json not found: {result_path}", file=sys.stderr)
         return 2
 
-    result = common.load_json(result_path)
+    raw_bytes = result_path.read_bytes()
+    result_sha256 = common.sha256_bytes(raw_bytes)
+    result = json.loads(raw_bytes.decode("utf-8-sig"))
     doc_index = common.load_json(Path(args.index)) if args.index and Path(args.index).exists() else None
+    case_plan = common.load_json(Path(args.plan)) if args.plan and Path(args.plan).exists() else None
     ver_report = common.load_json(Path(args.report)) if args.report and Path(args.report).exists() else None
+
+    _, ver_status = _validate_report_binding(ver_report, str(result.get("case_id", "")), result_sha256)
+    if args.report and ver_status.startswith("stale_report_rejected"):
+        print(f"[render_notes] WARNING: {ver_status}", file=sys.stderr)
 
     written: List[str] = []
     if args.md_out and args.md_out.lower() != "none":
         md_path = Path(args.md_out)
         md_path.parent.mkdir(parents=True, exist_ok=True)
-        md_path.write_text(render_markdown(result, doc_index, ver_report), encoding="utf-8")
-        written.append(f"md={md_path}")
+        md_path.write_text(render_markdown(result, result_sha256, doc_index, ver_report, case_plan), encoding="utf-8")
+        written.append(f"md={md_path} ({ver_status})")
 
     if args.csv_out and args.csv_out.lower() != "none":
         csv_path = Path(args.csv_out)
-        export_paper_card_csv(result, csv_path, doc_index)
+        export_paper_card_csv(result, csv_path, doc_index, case_plan)
         written.append(f"csv={csv_path}")
 
     if args.jsonl_out and args.jsonl_out.lower() != "none":

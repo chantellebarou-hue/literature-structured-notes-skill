@@ -6,12 +6,10 @@ An Agent-callable Skill for transforming real scientific papers into **section-a
 
 ## 1. Core Problems Solved
 
-Standard LLM paper summaries frequently fail on four critical axes of scientific reading. This Skill addresses all four systematically with deterministic tooling + structured verification:
-
-1. **对得上 (Section Alignment):** Reconstructs the paper's actual native section tree (`parse_and_index.py`) instead of flattening everything into a generic summary template, preserving original section order and inter-section argumentation flow, and scoring section coverage & order fidelity quantitatively (`verify_notes.py`).
-2. **留得住 (Condition & Boundary Preservation):** Captures all six core scientific elements (Research Question, Data/Materials, Method & Preconditions, Condition-Bound Key Findings, Conclusions, Limitations & Validity Boundaries) while explicitly binding quantitative findings to their qualifying preconditions and auditing unreported items via batch corpus probes (`query_index.py --check-unreported`).
-3. **找得回 (Verifiable Source Back-Linking):** Assigns every paragraph a deterministic canonical anchor (`[doc_id] p.{pdf_page} §{sec_id} ¶{para_idx}`, distinguishing `pdf_page` from `printed_page`) and programmatically verifies EVERY anchor, verbatim quote (exact, ligature/hyphen-normalized, and `...` ellipsis-bridged), and extracted numerical quantity back to source text — with automatic relocation hints whenever a quote drifts across pages.
-4. **用得上 (Reusable & Comparable Outputs):** Produces canonicalized, deduplicated Knowledge Points (handling terms, symbols, and abbreviations), strictly honors custom `/input/case.json` `output_contract` schemas, and deterministically renders reusable Markdown notes (Obsidian/Logseq/Notion YAML frontmatter), comparison-ready Paper Card CSV, and searchable Knowledge Points JSONL (`render_notes.py`).
+1. **对得上 (Section Alignment):** Reconstructs each paper's native section tree (`parse_and_index.py`), suppresses figure-panel titles and Table-of-Contents noise via layout geometry (with audit logs), preserves original section order and inter-section argumentation flow, and measures per-document section coverage & order fidelity across all indexed documents (`verify_notes.py`).
+2. **留得住 (Condition, Direction & Boundary Preservation):** Captures all six core scientific elements (non-empty check — empty keys score `0/6`), binds findings to qualifying preconditions and validity boundaries, enforces per-finding blind reread checks `(subject, comparator, metric, unit, direction, conditions)` + automated semantic consistency audits (`verify_notes.py`), and separates `not_reported` (verified via synonym probes on fully readable text) from `cannot_determine` (unread/encrypted/illegible).
+3. **找得回 (Verifiable Source Back-Linking):** Assigns canonical anchors (`[doc_id] p.{pdf_page} §{sec_id} ¶{para_idx}`, distinguishing `pdf_page` from `printed_page`), enforces strict declared `para_idx` matching with exact relocation hints on drift, reports `None`/`N/A` on zero denominators (never inflating `0/0` to `1.0`), and cryptographically binds `verification_report.json` and rendered Markdown to exact `result.json` SHA-256 bytes.
+4. **用得上 (Reusable, Contract-Aware Outputs):** Enforces full recursive `output_contract` validation (no silent 50-item array truncation, strict `null` checking, explicit unvalidated-boundary reporting), distinguishes contract-omitted fields (`— (not requested by output_contract)`) from paper-unreported fields (`not_reported`), and deterministically exports Markdown (YAML frontmatter), 16-column Paper Card CSV, and searchable Knowledge Points JSONL (`render_notes.py`).
 
 ---
 
@@ -19,52 +17,52 @@ Standard LLM paper summaries frequently fail on four critical axes of scientific
 
 ```text
 .
-├── SKILL.md                              # Agent-executable Skill specification v2.0 (YAML frontmatter + lean 5-step loop)
-├── README.md                             # Complete documentation, architecture, installation, usage, and maintenance guide
+├── SKILL.md                              # Agent-executable Skill specification v3.0
+├── README.md                             # Documentation, empty-dir walkthrough, dependencies & boundaries
 ├── GITHUB_URL.txt                        # Public GitHub repository link
 ├── scripts/
-│   ├── common.py                         # Zero-dependency shared text normalization, numeric extraction, and tool probing
-│   ├── prepare_case.py                   # One-shot Stage 1+2+3 accelerator -> contract_checklist, draft_skeleton, reading_packet
+│   ├── common.py                         # Stdlib text normalization, numeric/unit matching, SHA-256 & real PDF/PNG preview check
+│   ├── prepare_case.py                   # One-shot Stage 1+2+3 runner -> contract_checklist, quality-gated & budget-split reading_packet*
 │   ├── inspect_case.py                   # Stage 1: Parse /input/case.json & task.md, extract output_contract, scan inputs
-│   ├── parse_and_index.py                # Stage 2: Dual-backend PDF/three-line-table/OCR/MD/LaTeX/HTML/XML/DOCX parser & indexer
+│   ├── parse_and_index.py                # Stage 2: Dual-backend PDF/visual-table/figure-filter/time-budget-OCR & multi-format indexer
 │   ├── query_index.py                    # Stage 3: BM25, regex, section, page, element, and unreported-probe query CLI
-│   ├── verify_notes.py                   # Stage 5: Deep-contract, page-range/4-tier quote, numeric, precondition & dedup verifier
-│   └── render_notes.py                   # Stage 6: Deterministic Markdown / CSV / JSONL exporter
+│   ├── verify_notes.py                   # Stage 5: Full-contract, strict-anchor, semantic R3, multi-doc, preview & rendered-binding verifier
+│   └── render_notes.py                   # Stage 6: Cryptographically-bound, contract-aware Markdown / CSV / JSONL exporter
 ├── references/
 │   ├── field_dictionary.md               # Full field dictionary, epistemic status taxonomy, and verification modes
-│   ├── anchor_spec.md                    # Canonical anchor syntax, dual-page rules, and 4-tier quote matching spec
-│   ├── output_contract_guide.md          # Adapting cleanly to custom/strict case.json output_contract schemas
-│   ├── edge_case_playbook.md             # Handling scanned, encrypted, multi-column, garbled, ultra-long & conflicting inputs
-│   └── design_rationale.md               # Base-agent failure analysis, v2.0 architectural gains, and capability boundaries
+│   ├── anchor_spec.md                    # Canonical anchor syntax, strict para_idx rules, and literal quote-hit vs. semantic audit
+│   ├── output_contract_guide.md          # Handling strict (additionalProperties=false) vs. extensible output_contract schemas
+│   ├── edge_case_playbook.md             # Handling encrypted, scanned/OCR, garbled, multi-column, budget-capped & conflicting inputs
+│   └── design_rationale.md               # Architecture, capability boundaries, and isolated-directory evaluation methodology
 ├── templates/
 │   ├── result_default_schema.json        # Canonical JSON Schema for default structured reading notes
 │   ├── structured_notes_template.md      # Reusable Markdown reading-note template
 │   └── paper_card_columns.json           # Standardized cross-paper comparison schema
 ├── examples/
-│   ├── minimal_case_input.json           # Illustrative synthetic case.json (NOT formal test data)
+│   ├── minimal_case_input.json           # Illustrative synthetic case.json (NOT formal contest test data)
 │   ├── minimal_paper_excerpt.md          # Illustrative synthetic mini-paper with sections, table, preconditions & conflict
 │   ├── minimal_result_example.json       # Illustrative verified result.json generated on the synthetic mini-paper
-│   └── minimal_notes_example.md          # Illustrative rendered Markdown notes from render_notes.py
+│   └── minimal_notes_example.md          # Illustrative SHA-256-bound rendered Markdown notes from render_notes.py
 ├── benchmarks/
 │   ├── public_selfcheck_cases.json       # Public synthetic 3-case self-evaluation set (NOT official contest cases)
-│   └── eval_notes_benchmark.py           # Fair side-by-side 7-metric comparison scorer for Base vs. Skill outputs
+│   └── eval_notes_benchmark.py           # Isolated-directory local diagnostic scorer (rejects shared candidate output dirs)
 └── tests/
-    └── run_self_tests.py                 # Standalone 15-scenario automated regression & edge-case test suite
+    └── run_self_tests.py                 # Standalone 20-scenario PASS/FAIL/SKIP automated regression suite
 ```
 
 ---
 
 ## 3. Dependencies & Runtime Compatibility
 
-- **Required:** Python **3.8+** (standard library only — every script runs with zero mandatory pip packages!).
-- **Automatically detected & leveraged when available in the environment:**
+- **Required:** Python **3.8+** (standard library only — all scripts run with zero mandatory pip packages).
+- **Automatically detected & leveraged when available:**
   - **PDF layout extraction (priority cascade):**
-    1. `pymupdf` (`fitz`, recommended for exact multi-column XY-cut geometry, font-size heading detection, embedded TOC, table extraction, and PNG rendering)
+    1. `pymupdf` (`fitz` — zonal XY-cut multi-column reading order, font geometry, figure-panel filtering, span-intact visual table reconstruction, PNG rendering)
     2. Poppler CLI (`pdftotext -bbox-layout`, `pdfinfo`, `pdftoppm`)
     3. `pypdf` / `PyPDF2` (pure-Python fallback)
-  - **OCR fallback for scanned / garbled-font PDFs:** `tesseract` (automatically detects installed language packs via `tesseract --list-langs`, e.g., `chi_sim+eng` or `eng`) + `pymupdf` or `pdftoppm`.
+  - **OCR fallback for scanned / garbled-font PDFs:** `tesseract` (inspects `tesseract --list-langs` at runtime; warns honestly if a needed language pack such as `chi_sim` is absent; guards time budget with `--ocr-reserve-s 60`) + `pymupdf` or `pdftoppm`.
   - **Office / preview rendering (optional, only if editable outputs are requested):** LibreOffice (`soffice`) + `pdftoppm`.
-- **Optional local installation (if running outside the preconfigured container):**
+- **Optional local installation:**
   ```bash
   pip install pymupdf
   # System packages (Debian/Ubuntu):
@@ -73,61 +71,83 @@ Standard LLM paper summaries frequently fail on four critical axes of scientific
 
 ---
 
-## 4. Quick Start (Standalone CLI or Agent Invocation)
+## 4. Empty-Directory Walkthrough (Exact 5-Step Closure)
 
-### Agent Invocation
-Install this folder as a Skill (e.g., `/skills/weekly-skill`, `~/.claude/skills/literature-structured-notes`, or your framework's skill directory). The Agent triggers via `SKILL.md` whenever asked to summarize a paper into structured notes, extract a paper card or knowledge points, or back-link claims to source evidence.
+Try the complete pipeline from a **clean empty directory** copying ONLY the synthetic input (`examples/minimal_case_input.json` and `examples/minimal_paper_excerpt.md`):
 
-### Standalone Pipeline Invocation (v2.0 One-Shot Flow)
 ```bash
 SKILL_DIR=/path/to/literature-structured-notes
+DEMO_DIR=$(mktemp -d)
+mkdir -p "$DEMO_DIR/input" "$DEMO_DIR/work" "$DEMO_DIR/output"
 
-# 1. One-shot inspect + dual-backend/three-line-table/OCR parse + contract scaffold + unified reading_packet.md
-python3 "$SKILL_DIR/scripts/prepare_case.py" --input-dir /input --work-dir /app/work --ocr auto
+cp "$SKILL_DIR/examples/minimal_case_input.json" "$DEMO_DIR/input/case.json"
+cp "$SKILL_DIR/examples/minimal_paper_excerpt.md" "$DEMO_DIR/input/minimal_paper_excerpt.md"
 
-# 2. Optional targeted unreported-item probe or appendix search
-python3 "$SKILL_DIR/scripts/query_index.py" --index /app/work/doc_index.json \
-  --check-unreported "limitation|threat,random seed,code availability"
+# Step 1. One-shot inspect + parse + contract checklist + anchor-tagged reading packet
+python3 "$SKILL_DIR/scripts/prepare_case.py" \
+  --input-dir "$DEMO_DIR/input" --work-dir "$DEMO_DIR/work" --ocr auto --time-budget-s 240 --ocr-reserve-s 60
 
-# 3. (Agent reads /app/work/reading_packet.md & contract_checklist.md, writes /app/output/result.json)
+# Step 2. Inspect contract_checklist.md & reading_packet.md, perform per-finding reread audit,
+#         and save result.json (for this demo, copy the illustrative verified result):
+cp "$SKILL_DIR/examples/minimal_result_example.json" "$DEMO_DIR/output/result.json"
 
-# 4. Deterministically render reusable Markdown, CSV Paper Card, and JSONL Knowledge Points
+# Step 3. Draft render companion outputs (NO --report flag -> never reads stale reports!)
 python3 "$SKILL_DIR/scripts/render_notes.py" \
-  --result /app/output/result.json \
-  --index /app/work/doc_index.json \
-  --md-out /app/output/structured_notes.md \
-  --csv-out /app/output/paper_card.csv \
-  --jsonl-out /app/output/knowledge_points.jsonl
+  --result "$DEMO_DIR/output/result.json" \
+  --index "$DEMO_DIR/work/doc_index.json" \
+  --plan "$DEMO_DIR/work/case_plan.json" \
+  --md-out "$DEMO_DIR/output/structured_notes.md" \
+  --csv-out "$DEMO_DIR/output/paper_card.csv" \
+  --jsonl-out "$DEMO_DIR/output/knowledge_points.jsonl"
 
-# 5. Programmatically verify deep contract, sections, anchors, page-range/4-tier quotes, numbers & preconditions
+# Step 4. Strict verification (binds case_id + exact result.json SHA-256 into verification_report.json)
 python3 "$SKILL_DIR/scripts/verify_notes.py" \
-  --result /app/output/result.json \
-  --index /app/work/doc_index.json \
-  --plan /app/work/case_plan.json \
-  --output-dir /app/output \
-  --report /app/work/verification_report.json \
+  --result "$DEMO_DIR/output/result.json" \
+  --index "$DEMO_DIR/work/doc_index.json" \
+  --plan "$DEMO_DIR/work/case_plan.json" \
+  --output-dir "$DEMO_DIR/output" \
+  --report "$DEMO_DIR/work/verification_report.json" \
   --strict
+
+# Step 5. Final render bound to THIS report + verify rendered consistency (--verify-rendered)
+python3 "$SKILL_DIR/scripts/render_notes.py" \
+  --result "$DEMO_DIR/output/result.json" \
+  --index "$DEMO_DIR/work/doc_index.json" \
+  --plan "$DEMO_DIR/work/case_plan.json" \
+  --report "$DEMO_DIR/work/verification_report.json" \
+  --md-out "$DEMO_DIR/output/structured_notes.md" \
+  --csv-out "$DEMO_DIR/output/paper_card.csv" \
+  --jsonl-out "$DEMO_DIR/output/knowledge_points.jsonl"
+
+python3 "$SKILL_DIR/scripts/verify_notes.py" \
+  --result "$DEMO_DIR/output/result.json" \
+  --index "$DEMO_DIR/work/doc_index.json" \
+  --plan "$DEMO_DIR/work/case_plan.json" \
+  --output-dir "$DEMO_DIR/output" \
+  --report "$DEMO_DIR/work/verification_report.json" \
+  --strict --verify-rendered
 ```
 
-### Run Automated Self-Tests & Fair-Comparison Benchmark Harness
+### Run Automated Self-Tests & Isolated Benchmark Scorer
 ```bash
 python3 tests/run_self_tests.py
 python3 benchmarks/eval_notes_benchmark.py --index <doc_index.json> --plan <case_plan.json> \
-  --candidate skill=<skill_result.json> --candidate baseline=<base_result.json>
+  --candidate cand_a=/path/dir_a/result.json \
+  --candidate cand_b=/path/dir_b/result.json
 ```
 
 ---
 
 ## 5. Scope, Limitations & Verification Boundaries
 
-- **Machine-Verifiable (`machine_verified`):** Contract schema compliance, native section coverage & ordering, anchor existence (`doc_id`, `pdf_page`, `sec_id`, `para_idx`), 4-tier verbatim/ellipsis quote matching, numeric token presence in cited blocks, abbreviation/knowledge-point deduplication, and OCR/garbled/encryption status consistency.
-- **Requires Human Expert Review (`needs_human_review`):** Low-confidence OCR passages (`ocr_confidence < 75`), complex multi-line mathematical derivations with lost font glyphs, figure-only plotted numbers not repeated in text/tables, nuanced scientific validity/methodology critiques, and resolving genuine contradictions between tables and prose.
-- **Hard Refusal Boundaries:** Password-protected/encrypted PDFs without credentials, empty/corrupted files, and illegible scanned pages without OCR cannot be fabricated — the pipeline explicitly reports `status: "cannot_determine"` or `"partial"` with exact takeover coordinates.
+- **Programmatically Audited (`verify_notes.py`):** Full recursive `output_contract` compliance (no silent 50-item truncation; strict `null` typing; explicit reporting of depth/unsupported JSON Schema boundaries), per-document native section coverage & ordering across all docs, strict declared `para_idx` anchor checking with relocation hints, literal quote text-hit matching, rule-based per-finding semantic checks (token-boundary units, explicit polarity flips, comparative control swaps, dropped experimental conditions), numeric grounding (reporting `N/A` on zero denominators), non-empty 6-dimension coverage, SHA-256 report-to-Markdown binding, and real binary PDF/PNG Office preview validation.
+- **Requires Agent Reread / Human Expert Review (`needs_human_review`):** Complex negations or subtle domain claims beyond rule-based polarity checks; **ALL OCR-derived items** (mandatory page-image review when `ocr_confidence < 80`, plus visual verification of numbers/units even when `ocr_confidence >= 80`); multi-level/degraded tables marked `verify_raw_page`; complex garbled math/chemical structures; figure-only plotted numbers; and adjudicating genuine contradictions within the source paper.
+- **Hard Refusal / Partial Boundaries:** Password-protected/encrypted PDFs without credentials, empty/corrupted files, missing OCR language packs on scanned pages, and budget-skipped pages (`partial_time_budget`) are NEVER fabricated — the pipeline explicitly reports `status: "cannot_determine"` or `"partial"` with exact unread pages and takeover coordinates.
 
 ---
 
 ## 6. Version & Maintenance
 
-- **Version:** `2.0.0`
+- **Version:** `3.0.0`
 - **Target Standard:** Agent Skills (`SKILL.md`) / Harbor Runtime Contract (`reading-10` — 文献总结与结构化笔记)
-- **License:** MIT (open for reuse, adaptation, and community extension)
+- **License:** MIT

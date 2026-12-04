@@ -294,6 +294,11 @@ def format_anchor(
     return " ".join(parts)
 
 
+def sha256_bytes(data: bytes) -> str:
+    """Compute SHA-256 hex digest of raw bytes."""
+    return hashlib.sha256(data).hexdigest()
+
+
 def sha256_file(path: Path) -> str:
     """Compute SHA-256 hex digest of a file."""
     h = hashlib.sha256()
@@ -301,6 +306,111 @@ def sha256_file(path: Path) -> str:
         for chunk in iter(lambda: f.read(65536), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+# Scientific units for strict token-boundary grounding checks (prevents W/(m·K) falsely matching mW/(m·K))
+_SCI_UNIT_PATTERN = re.compile(
+    r"(?<![A-Za-zµμ°])("
+    r"mW/\(m[·.*]K\)|W/\(m[·.*]K\)|mW\s*m-1\s*K-1|W\s*m-1\s*K-1|"
+    r"mg/L|g/L|µg/L|ug/L|mol/L|mmol/L|mm/min|m/s|km/h|"
+    r"kPa|MPa|GPa|Pa|atm|bar|mmHg|"
+    r"meV|keV|MeV|GeV|TeV|eV|"
+    r"mW|kW|MW|GW|W|"
+    r"nm|µm|μm|um|mm|cm|km|"
+    r"µg|μg|ug|mg|kg|"
+    r"mL|ml|µL|μL|uL|"
+    r"kHz|MHz|GHz|THz|Hz|"
+    r"wt%|vol%|mol%|at%|"
+    r"mM|µM|μM|uM|mol|"
+    r"°C|K|ms|min|hr|h|FLOPs|TFLOPs|TFLOPS|BLEU|dB"
+    r")(?![A-Za-zµμ])"
+)
+
+# Short ambiguous single-letter units only matched when immediately following a number
+_SHORT_NUM_UNIT_RE = re.compile(
+    r"(?:\d+(?:\.\d+)?(?:\s*[±+-]\s*\d+(?:\.\d+)?)?\s+)(W|K|h|s|g|L|m)(?![A-Za-z0-9/])"
+)
+
+
+def extract_unit_tokens(text: str) -> List[str]:
+    """Extract scientific measurement units attached to numerical expressions."""
+    if not text:
+        return []
+    cleaned = text.replace("\u00b7", "·").replace("\u22c5", "·").replace("\u2212", "-")
+    units: List[str] = []
+    seen = set()
+    # Require unit to appear near a number (within 28 chars after a digit) to avoid prose false positives like 'K' or 'h'
+    for m in _SCI_UNIT_PATTERN.finditer(cleaned):
+        unit = m.group(1)
+        prefix = cleaned[max(0, m.start() - 28):m.start()]
+        if not re.search(r"\d", prefix):
+            continue
+        # Single-letter units must immediately follow a digit/number
+        if len(unit) == 1 and not re.search(r"\d\s*$", prefix):
+            continue
+        if unit not in seen:
+            seen.add(unit)
+            units.append(unit)
+    return units
+
+
+def unit_matches_source(unit: str, source_text: str) -> bool:
+    """Strictly verify a scientific unit appears in source_text with token boundaries (W/(m·K) != mW/(m·K))."""
+    if not unit or not source_text:
+        return False
+    src = source_text.replace("\u00b7", "·").replace("\u22c5", "·").replace("\u2212", "-")
+    u_norm = unit.replace("\u00b7", "·").replace("\u22c5", "·")
+    variants = {u_norm}
+    if "µ" in u_norm:
+        variants.add(u_norm.replace("µ", "μ"))
+        variants.add(u_norm.replace("µ", "u"))
+    if "μ" in u_norm:
+        variants.add(u_norm.replace("μ", "µ"))
+        variants.add(u_norm.replace("μ", "u"))
+    if "·" in u_norm:
+        variants.add(u_norm.replace("·", "."))
+        variants.add(u_norm.replace("·", "*"))
+        variants.add(u_norm.replace("·", " "))
+    for v in variants:
+        pat = r"(?<![A-Za-zµμ°])" + re.escape(v) + r"(?![A-Za-zµμ])"
+        if re.search(pat, src):
+            return True
+    return False
+
+
+def validate_preview_file(path: Path) -> Tuple[bool, str]:
+    """Verify a PDF or PNG preview file is non-empty and structurally valid (magic bytes + dimensions/pages)."""
+    if not path.exists():
+        return False, "file does not exist"
+    size = path.stat().st_size
+    if size == 0:
+        return False, "file is 0 bytes"
+    ext = path.suffix.lower()
+    head = path.read_bytes()[:32]
+    if ext == ".png":
+        if not head.startswith(b"\x89PNG\r\n\x1a\n") or len(head) < 24:
+            return False, "invalid PNG header"
+        import struct
+        w, h = struct.unpack(">II", head[16:24])
+        if w <= 0 or h <= 0:
+            return False, f"invalid PNG dimensions {w}x{h}"
+        return True, f"valid PNG {w}x{h} ({size} bytes)"
+    if ext == ".pdf":
+        if not head.startswith(b"%PDF-"):
+            return False, "invalid PDF header"
+        try:
+            import pymupdf as fitz  # type: ignore
+            d = fitz.open(str(path))
+            n_pages = len(d)
+            d.close()
+            if n_pages <= 0:
+                return False, "PDF has 0 pages"
+            return True, f"valid PDF {n_pages} page(s) ({size} bytes)"
+        except ImportError:
+            return True, f"valid PDF header ({size} bytes; page count unchecked without pymupdf)"
+        except Exception as exc:
+            return False, f"corrupted PDF: {exc}"
+    return size > 0, f"non-empty file ({size} bytes)"
 
 
 def load_json(path: Path) -> Any:

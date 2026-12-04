@@ -6,7 +6,10 @@
   "executive_summary": "本示例研究检验在二氧化硅气凝胶中引入纳米纤维素交联能否在常压干燥（APD）下兼顾低导热与高抗压强度。在 298 K、0.10 atm 干燥氮气（RH < 5%）条件下，15 wt% 配方（SC-15）将有效热导率降至 14.2 ± 0.6 mW/(m·K)（较纯二氧化硅对照组下降 24.5%，p < 0.001），同时抗压模量提升 4.4 倍至 185 ± 11 kPa；但该增益不适用于潮湿常压空气环境且在 450 K 以上因纤维素热解失效。",
   "paper_card": {
     "title": "Low-Pressure Thermal Conductivity of Silica-Cellulose Hybrid Aerogels (SYNTHETIC ILLUSTRATIVE EXAMPLE)",
-    "authors": ["Lin Chen", "Alex Rivera"],
+    "authors": [
+      "Lin Chen",
+      "Alex Rivera"
+    ],
     "year": 2025,
     "venue": "Illustrative Open Notes Preprint",
     "doi_or_id": "not_reported",
@@ -42,6 +45,26 @@
           "para_idx": 8,
           "element_ref": null,
           "verbatim_quote": "two early pilot samples cracked before measurement and were excluded from Table 1, leaving n = 40 measured monoliths across four cellulose loadings: 0, 5, 15, and 25 wt%"
+        },
+        {
+          "anchor": "[minimal_paper_excerpt] p.1 §S_Abstract ¶4",
+          "doc_id": "minimal_paper_excerpt",
+          "pdf_page": 1,
+          "printed_page": null,
+          "sec_id": "S_Abstract",
+          "para_idx": 4,
+          "element_ref": null,
+          "verbatim_quote": "Across 42 fabricated samples tested at 298 K and 0.10 atm, the optimal hybrid composition (SC-15) achieves an ETC of 14.2 ± 0.6 mW/(m·K), representing a 24.5% reduction compared with pure silica aerogel controls (18.8 ± 0.9 mW/(m·K), p < 0.001)."
+        },
+        {
+          "anchor": "[minimal_paper_excerpt] p.1 §S3 ¶11 (Tab.1)",
+          "doc_id": "minimal_paper_excerpt",
+          "pdf_page": 1,
+          "printed_page": null,
+          "sec_id": "S3",
+          "para_idx": 11,
+          "element_ref": "Tab.1",
+          "verbatim_quote": "Table 1: Measured effective thermal conductivity (k_eff) and compressive modulus across cellulose loadings at 298 K, 0.10 atm, dry N2 (n = 40 total; 10 per group)."
         }
       ]
     },
@@ -86,6 +109,16 @@
           "para_idx": 12,
           "element_ref": "Tab.1",
           "verbatim_quote": "At 15 wt% loading (SC-15), k_eff drops to 14.2 ± 0.6 mW/(m·K) while compressive modulus increases 4.4-fold from 42 ± 5 kPa to 185 ± 11 kPa."
+        },
+        {
+          "anchor": "[minimal_paper_excerpt] p.1 §S_Abstract ¶4",
+          "doc_id": "minimal_paper_excerpt",
+          "pdf_page": 1,
+          "printed_page": null,
+          "sec_id": "S_Abstract",
+          "para_idx": 4,
+          "element_ref": null,
+          "verbatim_quote": "Across 42 fabricated samples tested at 298 K and 0.10 atm, the optimal hybrid composition (SC-15) achieves an ETC of 14.2 ± 0.6 mW/(m·K), representing a 24.5% reduction compared with pure silica aerogel controls (18.8 ± 0.9 mW/(m·K), p < 0.001)."
         }
       ]
     },
@@ -133,7 +166,11 @@
       "page_end": 1,
       "purpose": "概述研究目标、核心量化结果（SC-15 降 24.5%）及主要工作边界（RH < 5%，< 450 K）。",
       "summary": "提出纳米纤维素交联降低气凝胶有效热导率并保持强度的研究问题，报告 SC-15 达到 14.2 ± 0.6 mW/(m·K)（p < 0.001），并明确指出在干燥氮气及 450 K 以下成立。",
-      "method_conditions": ["298 K", "0.10 atm", "dry nitrogen (RH < 5%)"],
+      "method_conditions": [
+        "298 K",
+        "0.10 atm",
+        "dry nitrogen (RH < 5%)"
+      ],
       "key_points": [
         "摘要提及 42 个制备样本，最优配方 SC-15 的 ETC 为 14.2 ± 0.6 mW/(m·K)（对比纯硅对照组 18.8 ± 0.9 mW/(m·K)）。",
         "超过 450 K 时因纤维素热解迅速退化。"
@@ -160,7 +197,10 @@
       "page_end": 1,
       "purpose": "界定研究缺口并提出 15 wt% 交联在常压干燥下抑制坍塌的机制假设。",
       "summary": "说明纯二氧化硅气凝胶易碎而传统复合策略会增加固相导热，进而提出 15 wt% 纳米纤维素交联的验证假设。",
-      "method_conditions": ["ambient-pressure drying (APD)", "15 wt% nanocellulose crosslinking"],
+      "method_conditions": [
+        "ambient-pressure drying (APD)",
+        "15 wt% nanocellulose crosslinking"
+      ],
       "key_points": [
         "既有复合方案常因固相导热增加抵消隔热收益。",
         "假设 15 wt% 纳米纤维素可抑制 APD 孔隙坍塌且不形成渗流导热通路。"
@@ -187,7 +227,12 @@
       "page_end": 1,
       "purpose": "给出样本量、排除规则、工艺参数与测试前提条件，并披露未报告项。",
       "summary": "说明排除 2 个开裂预实验样本后实测 n = 40 个块体，详细规定陈化、常压干燥、热导率及抗压测试条件，同时说明未报告随机化与单样本原始数据。",
-      "method_conditions": ["24 h aging at 323 K in ethanol", "APD at 353 K for 12 h", "guarded hot-plate at 298 K, 0.10 atm, dry N2 (RH < 5%)", "strain rate 1.0 mm/min"],
+      "method_conditions": [
+        "24 h aging at 323 K in ethanol",
+        "APD at 353 K for 12 h",
+        "guarded hot-plate at 298 K, 0.10 atm, dry N2 (RH < 5%)",
+        "strain rate 1.0 mm/min"
+      ],
       "key_points": [
         "4 个纤维素添加梯度：0、5、15、25 wt%，实测共 n = 40。",
         "未报告批次随机化流程及单个样本重复值。"
@@ -214,7 +259,10 @@
       "page_end": 1,
       "purpose": "通过 Table 1 对比不同纤维素配比，验证最优配比与过量失效机理。",
       "summary": "展示 0/5/15/25 wt% 四组热导率与抗压模量：SC-15 达到最低热导率 14.2 ± 0.6 mW/(m·K) 与 185 ± 11 kPa 模量；SC-25 因纤维连续导热桥导致热导率回升至 17.9 ± 0.8 mW/(m·K)。",
-      "method_conditions": ["n = 40 total (10 per group)", "298 K, 0.10 atm, dry N2"],
+      "method_conditions": [
+        "n = 40 total (10 per group)",
+        "298 K, 0.10 atm, dry N2"
+      ],
       "key_points": [
         "SC-0 到 SC-15：k_eff 由 18.8 ± 0.9 降至 14.2 ± 0.6 mW/(m·K)，模量由 42 ± 5 升至 185 ± 11 kPa。",
         "SC-25：模量继续升至 212 ± 14 kPa，但 k_eff 反弹至 17.9 ± 0.8 mW/(m·K)。"
@@ -251,7 +299,10 @@
       "page_end": 1,
       "purpose": "明确给出两条适用边界条件并总结结论。",
       "summary": "限定结论仅在 450 K 以下干燥低压环境中成立，指出常压潮湿空气表现未经测试且高温热解构成上限。",
-      "method_conditions": ["Operating temperature < 450 K", "Dry low-pressure atmosphere (0.10 atm, RH < 5%)"],
+      "method_conditions": [
+        "Operating temperature < 450 K",
+        "Dry low-pressure atmosphere (0.10 atm, RH < 5%)"
+      ],
       "key_points": [
         "潮湿常压空气性能未测试。",
         "热重分析显示 450 K 以上纤维素分解导致快速失重。"
@@ -311,7 +362,10 @@
       "id": "F2",
       "finding": "过量添加纤维素至 25 wt%（SC-25）会形成连续固相导热桥，使热导率较 SC-15 反弹升高。",
       "quantitative_evidence": "k_eff rises from 14.2 ± 0.6 to 17.9 ± 0.8 mW/(m·K) while compressive modulus increases to 212 ± 14 kPa",
-      "preconditions": ["25 wt% cellulose loading (SC-25)", "298 K, 0.10 atm, dry nitrogen (RH < 5%)"],
+      "preconditions": [
+        "25 wt% cellulose loading (SC-25)",
+        "298 K, 0.10 atm, dry nitrogen (RH < 5%)"
+      ],
       "validity_boundary": "Demonstrated across discrete loadings (0, 5, 15, 25 wt%); exact percolation threshold between 15 and 25 wt% is not reported.",
       "epistemic_status": "reported",
       "verification_mode": "machine_verified",
@@ -343,7 +397,10 @@
     {
       "id": "KP1",
       "canonical_name": "Effective Thermal Conductivity",
-      "aliases": ["ETC", "k_eff"],
+      "aliases": [
+        "ETC",
+        "k_eff"
+      ],
       "category": "variable",
       "definition": "气凝胶在给定温度与气压下的表观综合热导率，由防护热板装置测得。",
       "units_or_domain": "mW/(m·K)",
@@ -364,7 +421,9 @@
     {
       "id": "KP2",
       "canonical_name": "Ambient-Pressure Drying",
-      "aliases": ["APD"],
+      "aliases": [
+        "APD"
+      ],
       "category": "method",
       "definition": "气凝胶常压干燥工艺（本文中为 353 K 干燥 12 h，干燥前在乙醇中 323 K 陈化 24 h）。",
       "units_or_domain": "353 K, 12 h",
@@ -387,13 +446,21 @@
     {
       "item": "Sample batch randomization procedures and raw individual sample replicates",
       "epistemic_status": "not_reported",
-      "searched_probes": ["randomization", "raw individual sample replicates", "supplementary"],
+      "searched_probes": [
+        "randomization",
+        "raw individual sample replicates",
+        "supplementary"
+      ],
       "impact_note": "Prevents independent re-computation of p < 0.001 and variance homogeneity checks."
     },
     {
       "item": "Ambient humid-air thermal conductivity (1 atm, typical RH)",
       "epistemic_status": "not_reported",
-      "searched_probes": ["humid-air", "1 atm", "ambient"],
+      "searched_probes": [
+        "humid-air",
+        "1 atm",
+        "ambient"
+      ],
       "impact_note": "Results cannot be extrapolated to standard building/ambient-air insulation without further testing."
     }
   ],
@@ -449,7 +516,9 @@
       "topic": "Statistical test specification for p < 0.001",
       "reason": "Abstract reports p < 0.001 without naming the statistical test (e.g., two-sample t-test vs. ANOVA/Tukey) or providing raw replicates.",
       "severity": "low",
-      "affected_anchors": ["[minimal_paper_excerpt] p.1 §S_Abstract ¶4"],
+      "affected_anchors": [
+        "[minimal_paper_excerpt] p.1 §S_Abstract ¶4"
+      ],
       "human_action_needed": "Verify statistical test methodology if reusing quantitative significance in a meta-analysis."
     }
   ],

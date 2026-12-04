@@ -21,6 +21,7 @@ import re
 import statistics
 import subprocess
 import sys
+import time
 import xml.etree.ElementTree as ET
 import zipfile
 from collections import Counter
@@ -334,6 +335,338 @@ def _run_tesseract_ocr(image_path: Path, tesseract_bin: str, langs: List[str]) -
         return "", None, lang_arg
 
 
+def _is_figure_grid_false_positive(
+    tab_bbox: List[float],
+    clean_rows: List[List[str]],
+    raw_blocks: List[Dict[str, Any]],
+) -> Optional[str]:
+    """Reject vector-diagram / plot-axis grids falsely detected as tables by find_tables()."""
+    tx0, ty0, tx1, ty1 = tab_bbox
+    fig_caps = []
+    tab_caps = []
+    for b in raw_blocks:
+        txt = common.collapse_whitespace(b["text"])
+        if FIGURE_CAPTION_RE.match(txt):
+            fig_caps.append((b["bbox"], txt))
+        elif TABLE_CAPTION_RE.match(txt):
+            tab_caps.append((b["bbox"], txt))
+
+    def _horiz_overlap(bb: List[float]) -> bool:
+        return (min(tx1, bb[2]) - max(tx0, bb[0])) >= -25.0
+
+    # Vertical distance to closest Figure caption vs Table caption overlapping horizontally
+    fig_dist = min(
+        (min(abs(bb[1] - ty1), abs(ty0 - bb[3])) for bb, _ in fig_caps if _horiz_overlap(bb)),
+        default=9999.0,
+    )
+    tab_dist = min(
+        (min(abs(bb[1] - ty1), abs(ty0 - bb[3])) for bb, _ in tab_caps if _horiz_overlap(bb)),
+        default=9999.0,
+    )
+    if fig_dist <= 55.0 and fig_dist + 15.0 < tab_dist:
+        return f"adjacent_to_figure_caption(fig_dist={fig_dist:.1f}pt, tab_dist={tab_dist:.1f}pt)"
+
+    # On a figure-only page (has Figure captions but ZERO Table captions), reject grids above a Figure caption
+    if fig_caps and not tab_caps:
+        for bb, _ in fig_caps:
+            if ty0 < bb[1] and _horiz_overlap(bb):
+                return f"grid_above_figure_on_figure_only_page(fig_y={bb[1]:.1f})"
+
+    # Detect axis-tick / neural-layer plot blocks masquerading as tables when no Table caption is nearby
+    col_n = max((len(r) for r in clean_rows), default=0)
+    if tab_dist > 80.0:
+        if len(clean_rows) > 20 and col_n <= 2:
+            return f"tall_narrow_diagram_stack(rows={len(clean_rows)}, cols={col_n})"
+        all_cell_txt = " ".join(c for r in clean_rows for c in r if c).lower()
+        if ("iter." in all_cell_txt or "epochs" in all_cell_txt) and ("relu" in all_cell_txt or "error" in all_cell_txt):
+            return "plot_axis_or_architecture_diagram_text"
+        if all_cell_txt.count("relu") >= 2:
+            return "architecture_diagram_block"
+    return None
+
+
+def _assess_find_tables_quality(
+    page: Any,
+    tab_bbox: List[float],
+    raw_rows: List[List[Any]],
+    is_two_col: bool,
+) -> Tuple[bool, List[str]]:
+    """Quality-gate find_tables() output against intact page words (clipped cols, split words, collapsed rows)."""
+    issues: List[str] = []
+    pw = float(page.rect.width)
+    tx0, ty0, tx1, ty1 = tab_bbox
+    if is_two_col and (tx1 - tx0) < pw * 0.48:
+        bx0, bx1 = (0.0, pw * 0.52) if tx1 <= pw * 0.54 else ((pw * 0.48, pw) if tx0 >= pw * 0.46 else (0.0, pw))
+    else:
+        bx0, bx1 = 0.0, pw
+
+    words = page.get_text("words")
+    band_words = [w for w in words if w[0] >= bx0 - 2 and w[2] <= bx1 + 2 and w[1] >= ty0 - 4 and w[3] <= ty1 + 4]
+    inside_words = [w for w in band_words if w[0] >= tx0 - 4 and w[2] <= tx1 + 4]
+    outside_words = [w for w in band_words if w[2] < tx0 - 4 or w[0] > tx1 + 4]
+    # Ignore stray margin/caption words; check if >= 2 aligned words sit outside tab.bbox on same visual lines
+    if len(outside_words) >= 2:
+        issues.append(f"clipped_columns_outside_bbox({len(outside_words)}_words)")
+
+    # Check word slicing across adjacent find_tables() cells
+    cell_texts = [common.collapse_whitespace(str(c or "")) for r in raw_rows for c in r if c]
+    joined_cells_spaced = "  ".join(cell_texts)
+    sliced = 0
+    for w in inside_words:
+        tok = w[4].strip()
+        if len(tok) >= 5 and re.search(r"[A-Za-z]{4,}", tok):
+            if tok not in joined_cells_spaced:
+                sliced += 1
+    if sliced >= 2:
+        issues.append(f"word_slicing_across_cells({sliced}_words)")
+
+    # Check collapsed multi-line rows (single find_tables row packing >=3 visual lines inside cells)
+    non_empty_rows = [r for r in raw_rows if any(str(c or "").strip() for c in r)]
+    max_nl = max((str(c or "").count("\n") for r in non_empty_rows for c in r), default=0)
+    if max_nl >= 3 and len(non_empty_rows) <= 6:
+        issues.append(f"collapsed_multiline_rows(max_newlines={max_nl}, rows={len(non_empty_rows)})")
+
+    return (len(issues) == 0), issues
+
+
+def _reconstruct_visual_table(
+    page: Any,
+    tab_bbox: List[float],
+    is_two_col: bool,
+) -> Optional[Dict[str, Any]]:
+    """Span-intact X/Y visual table reconstructor preserving full words & multi-level spanning headers."""
+    pw = float(page.rect.width)
+    tx0, ty0, tx1, ty1 = tab_bbox
+    if is_two_col and (tx1 - tx0) < pw * 0.48:
+        bx0, bx1 = (0.0, pw * 0.52) if tx1 <= pw * 0.54 else ((pw * 0.48, pw) if tx0 >= pw * 0.46 else (0.0, pw))
+    else:
+        bx0, bx1 = 0.0, pw
+
+    words = [
+        w for w in page.get_text("words")
+        if w[0] >= bx0 - 2 and w[2] <= bx1 + 2 and w[1] >= ty0 - 6 and w[3] <= ty1 + 6
+    ]
+    if not words:
+        return None
+    words.sort(key=lambda w: ((w[1] + w[3]) * 0.5, w[0]))
+    vrows: List[List[Any]] = []
+    for w in words:
+        cy = (w[1] + w[3]) * 0.5
+        if not vrows or abs(cy - vrows[-1][0]) > 4.2:
+            vrows.append([cy, [w]])
+        else:
+            vrows[-1][1].append(w)
+
+    span_rows: List[Tuple[float, List[Tuple[float, float, str]]]] = []
+    all_used_x: List[float] = []
+    all_used_y: List[float] = []
+    for cy, ws in vrows:
+        ws.sort(key=lambda x: x[0])
+        cells: List[Tuple[float, float, str]] = []
+        cur = [ws[0]]
+        for w in ws[1:]:
+            if w[0] - cur[-1][2] > 8.5:
+                cells.append((round(cur[0][0], 1), round(cur[-1][2], 1), " ".join(x[4] for x in cur)))
+                cur = [w]
+            else:
+                cur.append(w)
+        cells.append((round(cur[0][0], 1), round(cur[-1][2], 1), " ".join(x[4] for x in cur)))
+        if len(cells) == 1 and (cells[0][1] - cells[0][0]) > (bx1 - bx0) * 0.55 and len(cells[0][2].split()) >= 8:
+            continue
+        if len(cells) == 1 and (TABLE_CAPTION_RE.match(cells[0][2]) or FIGURE_CAPTION_RE.match(cells[0][2])):
+            continue
+        span_rows.append((cy, cells))
+        for x0, x1, _ in cells:
+            all_used_x.extend([x0, x1])
+        all_used_y.extend([min(w[1] for w in ws), max(w[3] for w in ws)])
+
+    if len(span_rows) < 2:
+        return None
+
+    visual_lines = [" | ".join(t for _, _, t in cells) for _, cells in span_rows]
+    expanded_bbox = [
+        round(min(all_used_x) if all_used_x else tx0, 1),
+        round(min(all_used_y) if all_used_y else ty0, 1),
+        round(max(all_used_x) if all_used_x else tx1, 1),
+        round(max(all_used_y) if all_used_y else ty1, 1),
+    ]
+
+    def _row_has_data(cells: List[Tuple[float, float, str]]) -> bool:
+        return sum(1 for _, _, t in cells[1:] if re.search(r"(?:\d|O\(|±|%|\bN/A\b|—|–)", t)) >= 1
+
+    first_data_idx = 1
+    for i in range(1, min(4, len(span_rows))):
+        if _row_has_data(span_rows[i][1]):
+            first_data_idx = i
+            break
+    header_rows = span_rows[:first_data_idx]
+    body_rows = span_rows[first_data_idx:]
+    if not body_rows:
+        return {"degraded": True, "visual_lines": visual_lines, "bbox": expanded_bbox}
+
+    best_hdr_cells = max((r[1] for r in header_rows), key=len)
+    col_slots: List[List[float]] = [[c[0], c[1]] for c in best_hdr_cells]
+    for _, hcells in header_rows:
+        for c in hcells:
+            if not any(min(c[1], iv[1]) - max(c[0], iv[0]) > -4.0 for iv in col_slots):
+                col_slots.append([c[0], c[1]])
+    col_slots.sort(key=lambda iv: iv[0])
+
+    for _, bcells in body_rows:
+        for cx0, cx1, _ in bcells:
+            hits = [idx for idx, (s0, s1) in enumerate(col_slots) if min(cx1, s1) - max(cx0, s0) > -6.0]
+            if len(hits) == 1:
+                i = hits[0]
+                col_slots[i][0] = min(col_slots[i][0], cx0)
+                col_slots[i][1] = max(col_slots[i][1], cx1)
+
+    n_cols = len(col_slots)
+    if n_cols < 2 or n_cols > 18:
+        return {"degraded": True, "visual_lines": visual_lines, "bbox": expanded_bbox}
+
+    def _assign_cols(cx0: float, cx1: float, is_super_header: bool = False) -> List[int]:
+        overlaps = []
+        for idx, (s0, s1) in enumerate(col_slots):
+            ov = min(cx1, s1) - max(cx0, s0)
+            if ov > 0:
+                overlaps.append((idx, ov))
+        if overlaps:
+            min_frac = 0.12 if is_super_header else 0.25
+            sig = [idx for idx, ov in overlaps if ov >= min_frac * max(1.0, min(cx1 - cx0, col_slots[idx][1] - col_slots[idx][0]))]
+            return sig if sig else [max(overlaps, key=lambda x: x[1])[0]]
+        cc = (cx0 + cx1) * 0.5
+        # Check if centered neatly between two adjacent columns (e.g. centered super-header over subcolumns)
+        if is_super_header:
+            adj = [idx for idx, (s0, s1) in enumerate(col_slots) if abs(cc - (s0 + s1) * 0.5) <= 45.0]
+            if len(adj) >= 2:
+                return adj[:2]
+        best = min(range(n_cols), key=lambda idx: abs(cc - (col_slots[idx][0] + col_slots[idx][1]) * 0.5))
+        return [best]
+
+    col_header_parts: List[List[str]] = [[] for _ in range(n_cols)]
+    for h_idx, (_, hcells) in enumerate(header_rows):
+        is_super = (len(header_rows) >= 2 and h_idx < len(header_rows) - 1 and len(hcells) < n_cols)
+        for cx0, cx1, txt in hcells:
+            for idx in _assign_cols(cx0, cx1, is_super_header=is_super):
+                col_header_parts[idx].append(txt)
+    headers = [" / ".join(parts) if len(parts) > 1 else (parts[0] if parts else f"Col{i+1}") for i, parts in enumerate(col_header_parts)]
+
+    grid_rows: List[List[str]] = []
+    has_spanned_body = False
+    for _, bcells in body_rows:
+        row_arr = [""] * n_cols
+        for cx0, cx1, txt in bcells:
+            cols = _assign_cols(cx0, cx1, is_super_header=False)
+            if len(cols) > 1:
+                has_spanned_body = True
+                idx = cols[0]
+                span_lbl = f" [spans cols {cols[0]+1}-{cols[-1]+1}]"
+                row_arr[idx] = (row_arr[idx] + " " + txt + span_lbl).strip()
+            else:
+                idx = cols[0]
+                row_arr[idx] = (row_arr[idx] + " " + txt).strip()
+        grid_rows.append(row_arr)
+
+    md_lines = [
+        "| " + " | ".join(c.replace("|", "\\|") for c in headers) + " |",
+        "|" + "|".join(["---"] * n_cols) + "|",
+    ]
+    for r in grid_rows:
+        md_lines.append("| " + " | ".join(c.replace("|", "\\|") for c in r) + " |")
+
+    return {
+        "degraded": False,
+        "bbox": expanded_bbox,
+        "row_count": len(grid_rows) + 1,
+        "col_count": n_cols,
+        "rows_preview": ([headers] + grid_rows)[:40],
+        "markdown": "\n".join(md_lines),
+        "visual_lines": visual_lines,
+        "multilevel_header": len(header_rows) >= 2,
+        "has_spanned_cells": has_spanned_body,
+    }
+
+
+def _tag_figure_panel_labels(
+    blocks: List[Dict[str, Any]],
+    image_bboxes: List[List[float]],
+    numbered_headings_norm: set[str],
+) -> List[Dict[str, Any]]:
+    """R5: General layout-geometry filter tagging unnumbered figure-panel titles so they never become fake sections."""
+    filtered_log: List[Dict[str, Any]] = []
+    fig_caps: List[Tuple[List[float], str, str]] = []
+    for b in blocks:
+        txt = common.collapse_whitespace(b["text"])
+        m_fig = FIGURE_CAPTION_RE.match(txt)
+        if m_fig:
+            fig_caps.append((b["bbox"], f"Fig.{m_fig.group(1)}", common.normalize_for_match(txt)))
+    if not fig_caps and not image_bboxes:
+        return filtered_log
+
+    sig_imgs = [ib for ib in image_bboxes if (ib[2] - ib[0]) >= 30.0 and (ib[3] - ib[1]) >= 30.0]
+    for b in blocks:
+        if b.get("explicit_heading_level") or b.get("inside_table_bbox") or b.get("is_figure_labels"):
+            continue
+        txt = common.collapse_whitespace(b["text"])
+        if not txt or len(txt) > 85:
+            continue
+        # Never suppress real numbered headings, canonical headings, or captions
+        low = re.sub(r"[:.\s]+$", "", txt.lower())
+        if low in CANONICAL_UNNUMBERED_HEADINGS:
+            continue
+        if FIGURE_CAPTION_RE.match(txt) or TABLE_CAPTION_RE.match(txt):
+            continue
+        if any(pat.match(txt) for pat, _ in NUMBERED_HEADING_PATTERNS):
+            continue
+
+        bx0, by0, bx1, by1 = b["bbox"]
+        bw = max(1.0, bx1 - bx0)
+        txt_norm = common.normalize_for_match(txt)
+
+        # Check whether block sits above a Figure caption on this page
+        linked_cap = None
+        in_caption_text = False
+        for cb, cid, cnorm in fig_caps:
+            # Block sits in vertical zone above the figure caption (within 280 pt)
+            if (cb[1] - 280.0) <= by0 <= (cb[1] + 8.0) and by1 <= (cb[1] + 8.0):
+                linked_cap = cid
+                if txt_norm and len(txt_norm) >= 4 and txt_norm in cnorm:
+                    in_caption_text = True
+                    break
+
+        if not linked_cap:
+            continue
+
+        # Criterion 1: Directly adjacent to (or inside) a significant image bbox above the figure caption
+        near_image = False
+        for ix0, iy0, ix1, iy1 in sig_imgs:
+            x_ov = min(bx1, ix1) - max(bx0, ix0)
+            y_gap = max(0.0, max(iy0 - by1, by0 - iy1))
+            if x_ov >= 0.25 * min(bw, ix1 - ix0) and y_gap <= 32.0:
+                near_image = True
+                break
+
+        # Criterion 2: Vector-only figure panel label whose exact unnumbered text appears in the figure caption AND duplicates a numbered subsection
+        dup_numbered = bool(txt_norm and txt_norm in numbered_headings_norm)
+
+        if near_image or (in_caption_text and (dup_numbered or len(txt.split()) <= 8)):
+            reason = []
+            if near_image:
+                reason.append("adjacent_to_image_above_figure_caption")
+            if in_caption_text:
+                reason.append("mentioned_in_figure_caption")
+            if dup_numbered:
+                reason.append("duplicates_numbered_subsection")
+            b["is_figure_panel_label"] = True
+            filtered_log.append({
+                "text": txt,
+                "bbox": b["bbox"],
+                "linked_caption": linked_cap,
+                "reason": "+".join(reason),
+            })
+    return filtered_log
+
+
 def _extract_pdf_pymupdf(
     pdf_path: Path,
     work_dir: Path,
@@ -342,6 +675,8 @@ def _extract_pdf_pymupdf(
     ocr_mode: str,
     max_ocr_pages: int,
     max_render_pages: int,
+    deadline_monotonic: Optional[float] = None,
+    ocr_reserve_s: float = 60.0,
 ) -> Dict[str, Any]:
     """Extract PDF pages with PyMuPDF layout geometry, running header/footer stripping, and OCR fallback."""
     try:
@@ -380,6 +715,7 @@ def _extract_pdf_pymupdf(
         pw, ph = float(rect.width), float(rect.height)
         page_dict = page.get_text("dict")
         raw_blocks: List[Dict[str, Any]] = []
+        image_bboxes: List[List[float]] = []
         img_area = 0.0
         img_count = 0
 
@@ -388,6 +724,7 @@ def _extract_pdf_pymupdf(
             bbox = [round(float(x), 1) for x in blk.get("bbox", [0, 0, 0, 0])]
             if btype == 1:
                 img_count += 1
+                image_bboxes.append(bbox)
                 img_area += max(0.0, (bbox[2] - bbox[0]) * (bbox[3] - bbox[1]))
                 continue
             if btype != 0:
@@ -471,9 +808,12 @@ def _extract_pdf_pymupdf(
                     if sig:
                         edge_sig_counts[sig] += 1
 
-        # Optional PyMuPDF table extraction (standard + academic three-line table fallback)
+        # Optional PyMuPDF table extraction + R5 quality gate & span-intact visual reconstructor
         detected_tables: List[Dict[str, Any]] = []
+        rejected_table_candidates: List[Dict[str, Any]] = []
         has_table_caption_on_page = any(TABLE_CAPTION_RE.match(common.collapse_whitespace(b["text"])) for b in raw_blocks)
+        _, prelim_layout = _sort_blocks_reading_order(raw_blocks, pw)
+        is_two_col_page = prelim_layout == "two_column"
         if hasattr(page, "find_tables"):
             table_objs = []
             try:
@@ -493,20 +833,32 @@ def _extract_pdf_pymupdf(
                     rows = tab.extract()
                 except Exception:
                     continue
-                if rows and len(rows) >= 2 and max(len(r) for r in rows) >= 2:
-                    clean_rows = [
-                        [common.collapse_whitespace(str(c or "")) for c in r]
-                        for r in rows[:80]
-                    ]
-                    # Filter out empty rows and reject false-positive vector-diagram grids (>18 cols or >60% empty cells)
-                    clean_rows = [r for r in clean_rows if any(cell for cell in r)]
-                    if len(clean_rows) < 2:
-                        continue
-                    col_n = max(len(r) for r in clean_rows)
-                    total_cells = len(clean_rows) * col_n
-                    non_empty_cells = sum(1 for r in clean_rows for c in r if c)
-                    if col_n > 18 or (total_cells > 0 and (non_empty_cells / total_cells) < 0.40):
-                        continue
+                if not (rows and len(rows) >= 2 and max(len(r) for r in rows) >= 2):
+                    continue
+                tb = [round(float(x), 1) for x in tab.bbox]
+                clean_rows = [
+                    [common.collapse_whitespace(str(c or "")) for c in r]
+                    for r in rows[:80]
+                ]
+                clean_rows = [r for r in clean_rows if any(cell for cell in r)]
+                if len(clean_rows) < 2:
+                    continue
+                # Reject false-positive vector-figure / plot-axis grids
+                fp_reason = _is_figure_grid_false_positive(tb, clean_rows, raw_blocks)
+                if fp_reason:
+                    rejected_table_candidates.append({"bbox": tb, "reason": fp_reason})
+                    continue
+
+                col_n = max(len(r) for r in clean_rows)
+                total_cells = len(clean_rows) * col_n
+                non_empty_cells = sum(1 for r in clean_rows for c in r if c)
+                if col_n > 18 or (total_cells > 0 and (non_empty_cells / total_cells) < 0.35):
+                    rejected_table_candidates.append({"bbox": tb, "reason": f"sparse_or_wide_grid(cols={col_n}, fill={non_empty_cells}/{total_cells})"})
+                    continue
+
+                # R5 Quality Gate: check find_tables() for clipped cols, sliced words, or collapsed multi-line rows
+                ft_ok, q_issues = _assess_find_tables_quality(page, tb, rows, is_two_col_page)
+                if ft_ok:
                     md_lines = []
                     header = (clean_rows[0] + [""] * col_n)[:col_n]
                     md_lines.append("| " + " | ".join(c.replace("|", "\\|") for c in header) + " |")
@@ -515,13 +867,45 @@ def _extract_pdf_pymupdf(
                         padded = (r + [""] * col_n)[:col_n]
                         md_lines.append("| " + " | ".join(c.replace("|", "\\|") for c in padded) + " |")
                     detected_tables.append({
-                        "table_index_on_page": t_idx + 1,
-                        "bbox": [round(float(x), 1) for x in tab.bbox],
-                        "row_count": len(rows),
+                        "table_index_on_page": len(detected_tables) + 1,
+                        "bbox": tb,
+                        "row_count": len(clean_rows),
                         "col_count": col_n,
                         "rows_preview": clean_rows[:40],
                         "markdown": "\n".join(md_lines),
+                        "table_quality": "ok",
+                        "quality_issues": [],
                     })
+                else:
+                    # Fallback to span-intact X/Y visual table reconstruction (never emit mangled word-sliced tables!)
+                    vis = _reconstruct_visual_table(page, tb, is_two_col_page)
+                    if vis and not vis.get("degraded"):
+                        tqual = "reconstructed_multilevel_verify_raw" if (vis.get("has_spanned_cells") or vis.get("multilevel_header")) else "reconstructed_visual_ok"
+                        detected_tables.append({
+                            "table_index_on_page": len(detected_tables) + 1,
+                            "bbox": vis["bbox"],
+                            "row_count": vis["row_count"],
+                            "col_count": vis["col_count"],
+                            "rows_preview": vis["rows_preview"],
+                            "markdown": vis["markdown"],
+                            "visual_lines": vis["visual_lines"],
+                            "table_quality": tqual,
+                            "quality_issues": q_issues,
+                        })
+                    elif vis:
+                        detected_tables.append({
+                            "table_index_on_page": len(detected_tables) + 1,
+                            "bbox": vis["bbox"],
+                            "row_count": len(vis.get("visual_lines", [])),
+                            "col_count": 0,
+                            "rows_preview": [],
+                            "markdown": "",
+                            "visual_lines": vis.get("visual_lines", []),
+                            "table_quality": "degraded_verify_raw_page",
+                            "quality_issues": q_issues + ["visual_grid_ambiguous"],
+                        })
+                    else:
+                        rejected_table_candidates.append({"bbox": tb, "reason": f"degraded_unrecoverable({';'.join(q_issues)})"})
 
         page_label = None
         try:
@@ -538,10 +922,28 @@ def _extract_pdf_pymupdf(
             "height": round(ph, 1),
             "pdf_page_label": page_label,
             "blocks": raw_blocks,
+            "image_bboxes": image_bboxes,
             "image_count": img_count,
             "image_coverage": round(min(1.0, img_area / page_area), 3),
             "detected_tables": detected_tables,
+            "rejected_table_candidates": rejected_table_candidates,
         })
+
+    # Pre-scan numbered subsection titles across document + outline for R5 figure-panel duplicate check
+    numbered_headings_norm: set[str] = set()
+    for o in pdf_outline:
+        m_o = re.match(r"^(?:\d+(?:\.\d+){0,3}|[IVX]{1,5})\.?\s+(.+)$", o["title"])
+        if m_o:
+            numbered_headings_norm.add(common.normalize_for_match(m_o.group(1)))
+    for rp in raw_pages:
+        for b in rp["blocks"]:
+            t_c = common.collapse_whitespace(b["text"])
+            if len(t_c) <= 120:
+                for pat, _ in NUMBERED_HEADING_PATTERNS:
+                    m_nh = pat.match(t_c)
+                    if m_nh:
+                        numbered_headings_norm.add(common.normalize_for_match(m_nh.group(2)))
+                        break
 
     body_font_size = round(statistics.median(all_font_sizes), 2) if all_font_sizes else 10.0
     total_pages = len(raw_pages)
@@ -549,6 +951,8 @@ def _extract_pdf_pymupdf(
 
     ocr_pages_used = 0
     rendered_preview_pages = 0
+    ocr_skipped_budget_pages: List[int] = []
+    unread_pages: List[int] = []
     tesseract_bin = tools["cli_paths"].get("tesseract")
     ocr_langs = tools.get("tesseract_langs", [])
     ocr_dir = work_dir / "pages" / doc_id
@@ -556,6 +960,10 @@ def _extract_pdf_pymupdf(
     final_pages: List[Dict[str, Any]] = []
     for rp in raw_pages:
         pdf_page = rp["pdf_page"]
+        # R8: Hard wall-clock budget guard — if <15s left before deadline, stop processing remaining pages cleanly
+        if deadline_monotonic is not None and (deadline_monotonic - time.monotonic()) <= 15.0:
+            unread_pages.append(pdf_page)
+            continue
         ph = rp["height"]
         pw = rp["width"]
         edge_texts: List[str] = []
@@ -587,6 +995,9 @@ def _extract_pdf_pymupdf(
 
         # Fold clusters of >=3 consecutive isolated vector-figure tick/axis label fragments
         ordered_blocks = _fold_figure_label_noise(ordered_blocks)
+
+        # R5: Tag unnumbered figure-panel labels adjacent to images / figure captions so they never become fake sections
+        filtered_figure_labels = _tag_figure_panel_labels(ordered_blocks, rp.get("image_bboxes", []), numbered_headings_norm)
 
         printed_page = _extract_printed_page_from_band(edge_texts)
         if not printed_page and rp["pdf_page_label"] and rp["pdf_page_label"] != str(pdf_page):
@@ -650,7 +1061,14 @@ def _extract_pdf_pymupdf(
             )
 
         if (is_scanned_candidate or is_garbled_candidate) and (ocr_mode == "auto" or ocr_mode == "always"):
-            if tesseract_bin and ocr_pages_used < max_ocr_pages:
+            rem_s = (deadline_monotonic - time.monotonic()) if deadline_monotonic is not None else 999999.0
+            if tesseract_bin and ocr_pages_used < max_ocr_pages and rem_s <= ocr_reserve_s:
+                ocr_skipped_budget_pages.append(pdf_page)
+                unread_pages.append(pdf_page)
+                page_warnings.append(
+                    f"OCR skipped due to time budget guard (remaining={rem_s:.1f}s <= reserve={ocr_reserve_s:.0f}s); page marked unread/partial."
+                )
+            elif tesseract_bin and ocr_pages_used < max_ocr_pages:
                 ocr_dir.mkdir(parents=True, exist_ok=True)
                 img_path = ocr_dir / f"p{pdf_page:03d}.png"
                 try:
@@ -679,8 +1097,12 @@ def _extract_pdf_pymupdf(
                         joined_text = "\n\n".join(b["text"] for b in ordered_blocks)
                         qstats = common.detect_script_stats(joined_text)
                         page_warnings.append(
-                            f"OCR fallback applied (lang={lang_used}, mean_conf={ocr_conf}); verify critical numbers/formulas manually."
+                            f"OCR fallback applied (lang={lang_used}, mean_conf={ocr_conf}); inspect preview PNG whenever conf < 80 and visually verify all numbers/units."
                         )
+                        if "chi_sim" not in ocr_langs:
+                            page_warnings.append(
+                                f"OCR language pack notice: 'chi_sim' is not installed (available={ocr_langs}); Chinese/CJK glyphs on scanned pages cannot be OCR'd — verify preview PNG ({img_path.name})."
+                            )
                     else:
                         page_warnings.append("OCR attempted but did not yield substantially more usable text.")
                 except Exception as exc:
@@ -706,6 +1128,8 @@ def _extract_pdf_pymupdf(
             "blocks": ordered_blocks,
             "running_headers_footers": edge_texts,
             "detected_tables": rp["detected_tables"],
+            "rejected_table_candidates": rp.get("rejected_table_candidates", []),
+            "filtered_figure_labels": filtered_figure_labels,
             "image_count": rp["image_count"],
             "image_coverage": rp["image_coverage"],
             "quality": qstats,
@@ -716,13 +1140,16 @@ def _extract_pdf_pymupdf(
         })
 
     doc.close()
+    doc_status = "partial_time_budget" if (unread_pages or ocr_skipped_budget_pages) else "ok"
     return {
-        "status": "ok",
+        "status": doc_status,
         "backend": "pymupdf",
         "body_font_size": body_font_size,
         "metadata": metadata,
         "pdf_outline": pdf_outline,
         "pages": final_pages,
+        "unread_pages": sorted(set(unread_pages)),
+        "ocr_skipped_due_to_budget": sorted(set(ocr_skipped_budget_pages)),
     }
 
 
@@ -733,6 +1160,8 @@ def _extract_pdf_poppler(
     tools: Dict[str, Any],
     ocr_mode: str,
     max_ocr_pages: int,
+    deadline_monotonic: Optional[float] = None,
+    ocr_reserve_s: float = 60.0,
 ) -> Dict[str, Any]:
     """Fallback PDF extraction using Poppler (pdfinfo + pdftotext -bbox-layout / pdftotext + pdftoppm + tesseract)."""
     pdfinfo_bin = tools["cli_paths"].get("pdfinfo")
@@ -876,14 +1305,24 @@ def _extract_pdf_poppler(
                 "warnings": [],
             })
 
-    # OCR fallback for empty/low-text pages via pdftoppm + tesseract
+    # OCR fallback for empty/low-text pages via pdftoppm + tesseract (with R8 time-budget guard)
     ocr_used_count = 0
+    ocr_skipped_budget_pages: List[int] = []
+    unread_pages: List[int] = []
     if (ocr_mode in ("auto", "always")) and pdftoppm_bin and tesseract_bin:
         ocr_dir = work_dir / "pages" / doc_id
         for rp in raw_pages:
             joined = "\n\n".join(b["text"] for b in rp["blocks"])
             non_ws = len(re.sub(r"\s+", "", joined))
             if non_ws < 50 and ocr_used_count < max_ocr_pages:
+                rem_s = (deadline_monotonic - time.monotonic()) if deadline_monotonic is not None else 999999.0
+                if rem_s <= ocr_reserve_s:
+                    ocr_skipped_budget_pages.append(rp["pdf_page"])
+                    unread_pages.append(rp["pdf_page"])
+                    rp["warnings"].append(
+                        f"OCR skipped due to time budget guard (remaining={rem_s:.1f}s <= reserve={ocr_reserve_s:.0f}s); page marked unread/partial."
+                    )
+                    continue
                 ocr_dir.mkdir(parents=True, exist_ok=True)
                 prefix = ocr_dir / f"p{rp['pdf_page']:03d}"
                 subprocess.run(
@@ -916,13 +1355,16 @@ def _extract_pdf_poppler(
                         rp["quality"] = common.detect_script_stats(ocr_txt)
                         rp["warnings"].append(f"OCR fallback applied via pdftoppm+tesseract (conf={ocr_conf}).")
 
+    doc_status = "partial_time_budget" if (unread_pages or ocr_skipped_budget_pages) else "ok"
     return {
-        "status": "ok",
+        "status": doc_status,
         "backend": "poppler",
         "body_font_size": 10.0,
         "metadata": metadata,
         "pdf_outline": [],
         "pages": raw_pages,
+        "unread_pages": sorted(set(unread_pages)),
+        "ocr_skipped_due_to_budget": sorted(set(ocr_skipped_budget_pages)),
     }
 
 
@@ -1234,10 +1676,14 @@ def _classify_heading(
     body_font_size: float,
     in_references: bool,
     outline_titles: set[str],
+    in_toc: bool = False,
 ) -> Optional[Tuple[int, str, str]]:
     """Return (level, sec_num_or_tag, clean_heading) if block is a true section heading, else None."""
     txt = common.collapse_whitespace(block["text"])
     if not txt or len(txt) > 160:
+        return None
+    # Reject Table-of-Contents lines ending with trailing page numbers (e.g. "1 Introduction 2", "2.1 Methods .... 6")
+    if in_toc and re.search(r"(?:\.{2,}\s*\d{1,4}|\s+\d{1,3})$", txt):
         return None
     # Reject figure/table captions, URLs/emails, and arXiv/journal boilerplate stamps
     if FIGURE_CAPTION_RE.match(txt) or TABLE_CAPTION_RE.match(txt):
@@ -1246,7 +1692,7 @@ def _classify_heading(
         return None
     if re.match(r"^(?:arXiv:\s*\d|doi:\s*10\.|preprint|published\s+as|under\s+review|proceedings\s+of|copyright|©)", txt, re.IGNORECASE):
         return None
-    if block.get("inside_table_bbox"):
+    if block.get("inside_table_bbox") or block.get("is_figure_panel_label") or block.get("is_figure_labels"):
         return None
 
     # Explicit heading from Markdown/HTML/LaTeX/DOCX
@@ -1303,8 +1749,13 @@ def _classify_heading(
                 continue
             if rest.endswith(".") and len(words) > 5 and not font_boost:
                 continue
-            # Reject measurement units like "10 mg of..."
+            # Reject numbered prose list items ending with colon (e.g. "2. For large models trained with ...:")
+            if rest.endswith(":") and len(words) > 4:
+                continue
+            # Reject measurement/count labels like "10 mg of...", "1 Layer", "2 Layers 4 Layers" unless styled as heading
             if re.match(r"^(?:mg|kg|ml|mL|nm|um|mm|cm|km|ms|Hz|kHz|MHz|GHz|eV|keV|MeV|GeV|K|°C|%|mol|mM)\b", rest):
+                continue
+            if not font_boost and re.match(r"^(?:layer|layers|step|steps|epoch|epochs|head|heads|sample|samples|trial|trials|run|runs)\b", rest, re.IGNORECASE):
                 continue
             lvl = min(4, num_str.count(".") + 1)
             return lvl, num_str, txt
@@ -1368,13 +1819,14 @@ def build_document_structure(
     para_idx = 0
     sec_counter = 0
     in_references = False
+    in_toc = False
     detected_title = extracted.get("metadata", {}).get("title", "")
 
     for page in pages:
         pdf_page = page["pdf_page"]
         printed_page = page.get("printed_page")
 
-        # Also record geometric PyMuPDF tables if present
+        # Also record geometric/visual tables with R5 quality metadata
         for dt in page.get("detected_tables", []):
             tables.append({
                 "table_id": f"AutoTab_p{pdf_page}_{dt['table_index_on_page']}",
@@ -1388,6 +1840,9 @@ def build_document_structure(
                 "col_count": dt["col_count"],
                 "rows_preview": dt["rows_preview"],
                 "markdown": dt.get("markdown", ""),
+                "visual_lines": dt.get("visual_lines", []),
+                "table_quality": dt.get("table_quality", "ok"),
+                "quality_issues": dt.get("quality_issues", []),
                 "anchor": common.format_anchor(doc_id, pdf_page, current_sec["sec_id"], None, printed_page, f"AutoTab#{dt['table_index_on_page']}"),
             })
 
@@ -1409,10 +1864,15 @@ def build_document_structure(
                 and common.normalize_for_match(text) == common.normalize_for_match(detected_title)
                 and blk.get("explicit_heading_level") != 2
             )
-            heading_hit = None if is_first_title_block else _classify_heading(blk, body_font, in_references, outline_titles)
+            heading_hit = None if is_first_title_block else _classify_heading(blk, body_font, in_references, outline_titles, in_toc=in_toc)
 
             if heading_hit is not None:
                 lvl, num_tag, clean_hd = heading_hit
+                low_clean_hd = re.sub(r"[:.\s]+$", "", clean_hd.lower())
+                if low_clean_hd in ("contents", "table of contents", "目录"):
+                    in_toc = True
+                elif in_toc and not re.search(r"\s+\d{1,3}$", clean_hd):
+                    in_toc = False
                 sec_counter += 1
                 low_hd = re.sub(r"[^a-z\u4e00-\u9fff]+", "", clean_hd.lower())
                 if num_tag:
@@ -1591,6 +2051,8 @@ def build_document_structure(
         "dual_page_numbering_detected": len(printed_diff_pages) > 0,
         "dual_page_samples": printed_diff_pages[:5],
         "ocr_pages": ocr_pages,
+        "unread_pages": extracted.get("unread_pages", []),
+        "ocr_skipped_due_to_budget": extracted.get("ocr_skipped_due_to_budget", []),
         "page_warnings": warn_pages,
         "pdf_outline": extracted.get("pdf_outline", []),
         "sections": sections,
@@ -1609,6 +2071,8 @@ def build_document_structure(
                 "preview_image": p["preview_image"],
                 "quality": p["quality"],
                 "running_headers_footers": p["running_headers_footers"],
+                "filtered_figure_labels": p.get("filtered_figure_labels", []),
+                "rejected_table_candidates": p.get("rejected_table_candidates", []),
                 "warnings": p["warnings"],
             }
             for p in pages
@@ -1690,6 +2154,8 @@ def parse_single_file(
     ocr_mode: str,
     max_ocr_pages: int,
     max_render_pages: int,
+    deadline_monotonic: Optional[float] = None,
+    ocr_reserve_s: float = 60.0,
 ) -> Dict[str, Any]:
     """Dispatch single file to the best available extraction backend."""
     if not path.exists():
@@ -1735,11 +2201,17 @@ def parse_single_file(
         extracted: Optional[Dict[str, Any]] = None
         if tools["python_modules"].get("pymupdf") or tools["python_modules"].get("fitz"):
             try:
-                extracted = _extract_pdf_pymupdf(path, work_dir, doc_id, tools, ocr_mode, max_ocr_pages, max_render_pages)
+                extracted = _extract_pdf_pymupdf(
+                    path, work_dir, doc_id, tools, ocr_mode, max_ocr_pages, max_render_pages,
+                    deadline_monotonic=deadline_monotonic, ocr_reserve_s=ocr_reserve_s,
+                )
             except Exception as exc:
                 extracted = {"status": "parse_failed", "backend": "pymupdf", "error": str(exc), "pages": [], "pdf_outline": [], "metadata": {}}
         if (extracted is None or (extracted["status"] == "parse_failed" and extracted["status"] != "encrypted_pdf")) and tools["cli_tools"].get("pdftotext"):
-            extracted = _extract_pdf_poppler(path, work_dir, doc_id, tools, ocr_mode, max_ocr_pages)
+            extracted = _extract_pdf_poppler(
+                path, work_dir, doc_id, tools, ocr_mode, max_ocr_pages,
+                deadline_monotonic=deadline_monotonic, ocr_reserve_s=ocr_reserve_s,
+            )
         if (extracted is None or extracted["status"] in ("parse_failed", "no_backend")) and (tools["python_modules"].get("pypdf") or tools["python_modules"].get("PyPDF2")):
             try:
                 extracted = _extract_pdf_pypdf(path)
@@ -1761,7 +2233,11 @@ def main() -> int:
     parser.add_argument("--ocr", choices=["auto", "always", "never"], default="auto", help="OCR policy for scanned/garbled PDF pages")
     parser.add_argument("--max-ocr-pages", type=int, default=25, help="Max PDF pages to OCR per document (budget guard)")
     parser.add_argument("--max-render-pages", type=int, default=8, help="Max preview PNG pages to render when OCR unavailable")
+    parser.add_argument("--time-budget-s", type=float, default=240.0, help="Wall-clock preprocessing budget in seconds (0=unlimited)")
+    parser.add_argument("--ocr-reserve-s", type=float, default=60.0, help="Stop launching new OCR pages when remaining time <= this many seconds")
     args = parser.parse_args()
+
+    deadline_mono = (time.monotonic() + args.time_budget_s) if (args.time_budget_s and args.time_budget_s > 0) else None
 
     work_dir = Path(args.work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -1798,7 +2274,10 @@ def main() -> int:
             suffix += 1
         used_ids.add(doc_id)
 
-        entry = parse_single_file(sp, doc_id, work_dir, tools, args.ocr, args.max_ocr_pages, args.max_render_pages)
+        entry = parse_single_file(
+            sp, doc_id, work_dir, tools, args.ocr, args.max_ocr_pages, args.max_render_pages,
+            deadline_monotonic=deadline_mono, ocr_reserve_s=args.ocr_reserve_s,
+        )
         sec_files = write_section_chunks(entry, chunks_root)
         docs.append(entry)
         section_map_docs.append({
@@ -1815,6 +2294,8 @@ def main() -> int:
             "layout_summary": entry.get("layout_summary", {}),
             "dual_page_numbering_detected": entry.get("dual_page_numbering_detected", False),
             "ocr_pages": entry.get("ocr_pages", []),
+            "unread_pages": entry.get("unread_pages", []),
+            "ocr_skipped_due_to_budget": entry.get("ocr_skipped_due_to_budget", []),
             "figures_count": len(entry["figures"]),
             "tables_count": len(entry["tables"]),
             "equations_count": len(entry["equations"]),

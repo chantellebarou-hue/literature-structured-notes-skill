@@ -1,7 +1,9 @@
 ---
 case_id: "example-synthetic-thermo-001"
+result_sha256: "582ad53446bc3ef8f82663f8cc1412df786d9f24456822cc5c55e07b3edde57a"
 title: "Low-Pressure Thermal Conductivity of Silica-Cellulose Hybrid Aerogels (SYNTHETIC ILLUSTRATIVE EXAMPLE)"
 status: "completed"
+verification_status: "verified"
 year: "2025"
 venue: "Illustrative Open Notes Preprint"
 anchor_valid_rate: 1.0
@@ -10,7 +12,7 @@ quote_verified_rate: 1.0
 
 # Low-Pressure Thermal Conductivity of Silica-Cellulose Hybrid Aerogels (SYNTHETIC ILLUSTRATIVE EXAMPLE)
 
-> **Case ID:** `example-synthetic-thermo-001` | **Status:** `completed` | **Authors:** Lin Chen; Alex Rivera | **Year / Venue:** 2025 / Illustrative Open Notes Preprint
+> **Case ID:** `example-synthetic-thermo-001` | **Status:** `completed` | **Verification:** `verified` | **Authors:** Lin Chen; Alex Rivera | **Year / Venue:** 2025 / Illustrative Open Notes Preprint
 
 ## 1. Executive Summary
 
@@ -21,9 +23,9 @@ quote_verified_rate: 1.0
 | Dimension | Structured Content | Primary Anchor | Verification Mode |
 |---|---|---|---|
 | **Research Question & Hypotheses** | 检验 15 wt% 纳米纤维素交联能否在常压干燥（ambient-pressure drying, APD）中抑制孔隙坍塌，在降低有效热导率（ETC）的同时维持抗压强度而不形成固相导热通路。 | `[minimal_paper_excerpt] p.1 §S1 ¶6` | `machine_verified` |
-| **Data & Materials** | 共制备 42 个样本，其中 2 个预实验样本开裂被排除，Table 1 实测 n = 40 个气凝胶块体（0/5/15/25 wt% 四组，每组 10 个）。 | `[minimal_paper_excerpt] p.1 §S2 ¶8` | `machine_verified` |
+| **Data & Materials** | 共制备 42 个样本，其中 2 个预实验样本开裂被排除，Table 1 实测 n = 40 个气凝胶块体（0/5/15/25 wt% 四组，每组 10 个）。 | `[minimal_paper_excerpt] p.1 §S2 ¶8; [minimal_paper_excerpt] p.1 §S_Abstract ¶4; [minimal_paper_excerpt] p.1 §S3 ¶11 (Ta…` | `machine_verified` |
 | **Method & Preconditions** | 乙醇中 323 K 陈化 24 h，353 K 常压干燥 12 h；防护热板法在 298 K、0.10 atm、干燥氮气（RH < 5%）测 k_eff；抗压模量应变率 1.0 mm/min。 | `[minimal_paper_excerpt] p.1 §S2 ¶8; [minimal_paper_excerpt] p.1 §S2 ¶9` | `machine_verified` |
-| **Key Findings (Condition-Bound)** | SC-15（15 wt%）在 298 K、0.10 atm 干燥氮气下达到最低 k_eff = 14.2 ± 0.6 mW/(m·K)（较 SC-0 降 24.5%，p < 0.001）且模量升至 185 ± 11 kPa（4.4 倍）；增至 25 wt% 时因固相导热桥形成而回升至 17.9 ± 0.8 mW/(m·K)。 | `[minimal_paper_excerpt] p.1 §S3 ¶12` | `machine_verified` |
+| **Key Findings (Condition-Bound)** | SC-15（15 wt%）在 298 K、0.10 atm 干燥氮气下达到最低 k_eff = 14.2 ± 0.6 mW/(m·K)（较 SC-0 降 24.5%，p < 0.001）且模量升至 185 ± 11 kPa（4.4 倍）；增至 25 wt% 时因固相导热桥形成而回升至 17.9 ± 0.8 mW/(m·K)。 | `[minimal_paper_excerpt] p.1 §S3 ¶12; [minimal_paper_excerpt] p.1 §S_Abstract ¶4` | `machine_verified` |
 | **Core Conclusions** | 在 450 K 以下、干燥低压环境中，15 wt% 二氧化硅-纤维素交联能够化解力学强度与隔热性能之间的权衡。 | `[minimal_paper_excerpt] p.1 §S4 ¶14` | `source_grounded_interpretive` |
 | **Limitations & Validity Boundaries** | （1）所有热导率测试严格限于 0.10 atm 干燥氮气（RH < 5%），潮湿常压空气性能未测；（2）450 K 以上纤维素热解导致快速失重，限制工作温度上限。 | `[minimal_paper_excerpt] p.1 §S4 ¶14` | `machine_verified` |
 
@@ -132,9 +134,10 @@ quote_verified_rate: 1.0
 
 ## 7. Automated Verification Summary
 
+- **Bound Result SHA-256:** `582ad53446bc3ef8f82663f8cc1412df786d9f24456822cc5c55e07b3edde57a`
 - **Verifier Passed:** `True`
-- **Contract OK:** `True`
-- **Valid Anchors:** `1.0` (27 total)
-- **Verified Verbatim Quotes:** `1.0` (21 total)
+- **Contract OK / Semantic Audit OK:** `True` / `True`
+- **Valid Anchors:** `1.0` (30 total)
+- **Quote Text Hits (literal text match only):** `1.0` (24 total)
 - **Numeric Grounding Rate:** `1.0` (75 checked)
 - **Section Coverage / Order Fidelity:** `1.0` / `1.0`
