@@ -1,0 +1,68 @@
+{
+  "_notice": "PUBLIC SYNTHETIC SELF-EVALUATION BENCHMARK — NOT OFFICIAL CONTEST TEST CASES OR PREPARED ANSWERS.",
+  "schema_version": "public-selfcheck-benchmark/v1",
+  "purpose": "Reproducible, open synthetic micro-benchmark enabling fair side-by-side comparison between a base Agent and a Skill-equipped Agent under identical documents, identical parsing tools, and identical budgets.",
+  "cases": [
+    {
+      "bench_id": "pub-bench-01-aerogel-conflict",
+      "focus": "Native section alignment + condition-bound quantitative findings + Abstract-vs-Table sample-count conflict + unreported randomization audit",
+      "input_file": "../examples/minimal_paper_excerpt.md",
+      "case_file": "../examples/minimal_case_input.json",
+      "expected_checks": {
+        "min_section_coverage": 1.0,
+        "min_section_order_fidelity": 1.0,
+        "min_anchor_valid_rate": 0.95,
+        "min_quote_verified_rate": 0.95,
+        "min_numeric_grounding_rate": 0.95,
+        "min_precondition_binding_rate": 1.0,
+        "must_detect_conflict_tokens": ["42", "40"],
+        "must_flag_unreported_tokens": ["randomization", "humid"]
+      }
+    },
+    {
+      "bench_id": "pub-bench-02-strict-contract-bilingual",
+      "focus": "Strict additionalProperties=false contract compliance + Chinese bilingual terminology deduplication + zero extra keys",
+      "synthetic_document": "# 基于多尺度图神经网络的催化剂活性预测\n\n## 摘要\n本研究提出多尺度图注意力网络（Multi-Scale Graph Attention Network, MSGAT）用于预测单原子催化剂的析氢过电位。在 3,200 个 DFT 计算构型上，MSGAT 将测试集 MAE 降至 0.041 eV（对比基线 CGCNN 的 0.068 eV，降幅 39.7%），但仅在酸性介质（pH = 0）理想真空板层模型下验证。\n\n## 1. 方法与条件\n训练集、验证集与测试集按 8:1:1 划分（随机种子 42，学习率 5e-4，批大小 64）。实验未报告溶剂化显式水分子效应与高温（> 400 K）热稳定性。\n\n## 2. 实验结果与局限\nTable 1: 测试集析氢过电位预测误差（n = 320，pH = 0 真空模型）。\n| 模型 | MAE (eV) | RMSE (eV) |\n|---|---|---|\n| CGCNN | 0.068 | 0.095 |\n| MSGAT | 0.041 | 0.059 |\n\n主要局限在于未在真实电解液溶剂化环境与实验电化学测得数据上进行外推验证。",
+      "synthetic_case_json": {
+        "case_id": "pub-bench-02-strict-bilingual",
+        "output_language": "zh",
+        "output_contract": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["case_id", "status", "summary", "sections", "key_findings", "unreported_items", "sources"],
+          "properties": {
+            "case_id": {"type": "string"},
+            "status": {"type": "string", "enum": ["completed", "partial", "cannot_determine"]},
+            "summary": {"type": "string"},
+            "sections": {"type": "array"},
+            "key_findings": {"type": "array"},
+            "unreported_items": {"type": "array"},
+            "sources": {"type": "array"}
+          }
+        }
+      },
+      "expected_checks": {
+        "strict_additional_properties": true,
+        "min_anchor_valid_rate": 0.95,
+        "min_quote_verified_rate": 0.95,
+        "must_capture_precondition_tokens": ["pH = 0", "3,200", "0.041"]
+      }
+    },
+    {
+      "bench_id": "pub-bench-03-label-mismatch-and-boundary",
+      "focus": "Misleading domain metadata label rejection + explicit cannot_determine / not_reported separation",
+      "synthetic_document": "# Seasonal Dissolved Oxygen Dynamics in Alpine Reservoirs\n\n## 1. Study Site and Measurements\nWe monitored dissolved oxygen (DO) across 18 alpine lakes between May and October 2024 at 2 m depth using optical sensors (accuracy ±0.1 mg/L). Winter ice-cover measurements were not collected.\n\n## 2. Findings and Limitations\nMean summer DO declined by 1.4 mg/L (from 9.8 to 8.4 mg/L, p = 0.004) when surface water temperatures exceeded 16 °C. Deep hypolimnion profiles below 15 m were not sampled due to sensor cable length constraints.",
+      "synthetic_case_json": {
+        "case_id": "pub-bench-03-label-trap",
+        "domain": "high_energy_particle_physics",
+        "title": "Higgs Boson Decay Channels at 14 TeV",
+        "output_language": "zh"
+      },
+      "expected_checks": {
+        "must_trigger_label_mismatch_alert": true,
+        "must_not_contain_hallucinated_tokens": ["Higgs", "14 TeV", "LHC"],
+        "must_ground_actual_tokens": ["18", "1.4 mg/L", "16"]
+      }
+    }
+  ]
+}

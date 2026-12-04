@@ -1,0 +1,235 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://example.org/schemas/literature-structured-notes-result/v1",
+  "title": "Literature Structured Notes Default Result Schema",
+  "description": "Default canonical schema for /app/output/result.json when /input/case.json does not mandate a custom output_contract schema.",
+  "type": "object",
+  "required": [
+    "case_id",
+    "status",
+    "status_reason",
+    "paper_card",
+    "sections",
+    "key_findings",
+    "knowledge_points",
+    "unreported_items",
+    "conflicts",
+    "sources",
+    "uncertainty",
+    "change_records"
+  ],
+  "$defs": {
+    "anchor": {
+      "type": "object",
+      "required": ["anchor", "doc_id", "pdf_page", "verbatim_quote"],
+      "properties": {
+        "anchor": { "type": "string", "description": "Canonical anchor string, e.g. [paper] p.4 §S2.1 ¶28" },
+        "doc_id": { "type": "string" },
+        "pdf_page": { "type": "integer", "minimum": 1 },
+        "printed_page": { "type": ["string", "null"] },
+        "sec_id": { "type": ["string", "null"] },
+        "para_idx": { "type": ["integer", "null"], "minimum": 1 },
+        "element_ref": { "type": ["string", "null"], "description": "Optional Fig.1 / Tab.2 / Eq.3" },
+        "verbatim_quote": { "type": "string", "minLength": 1 }
+      }
+    },
+    "cardDimension": {
+      "type": "object",
+      "required": ["summary", "epistemic_status", "verification_mode", "anchors"],
+      "properties": {
+        "summary": { "type": "string" },
+        "details": { "type": "array", "items": { "type": "string" } },
+        "epistemic_status": {
+          "type": "string",
+          "enum": ["reported", "inferred_from_source", "not_reported", "cannot_determine", "conflicting"]
+        },
+        "verification_mode": {
+          "type": "string",
+          "enum": ["machine_verified", "source_grounded_interpretive", "needs_human_review"]
+        },
+        "anchors": { "type": "array", "items": { "$ref": "#/$defs/anchor" } }
+      }
+    }
+  },
+  "properties": {
+    "case_id": { "type": "string" },
+    "status": { "type": "string", "enum": ["completed", "partial", "cannot_determine", "failed"] },
+    "status_reason": { "type": "string" },
+    "executive_summary": { "type": "string" },
+    "paper_card": {
+      "type": "object",
+      "required": [
+        "title",
+        "authors",
+        "year",
+        "venue",
+        "language",
+        "research_question",
+        "data_and_materials",
+        "method_and_conditions",
+        "key_findings_summary",
+        "conclusions",
+        "limitations_and_boundaries"
+      ],
+      "properties": {
+        "title": { "type": "string" },
+        "authors": { "type": ["string", "array"] },
+        "year": { "type": ["string", "integer"] },
+        "venue": { "type": "string" },
+        "doi_or_id": { "type": "string" },
+        "language": { "type": "string" },
+        "research_question": { "$ref": "#/$defs/cardDimension" },
+        "data_and_materials": { "$ref": "#/$defs/cardDimension" },
+        "method_and_conditions": { "$ref": "#/$defs/cardDimension" },
+        "key_findings_summary": { "$ref": "#/$defs/cardDimension" },
+        "conclusions": { "$ref": "#/$defs/cardDimension" },
+        "limitations_and_boundaries": { "$ref": "#/$defs/cardDimension" }
+      }
+    },
+    "sections": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["sec_id", "heading", "level", "page_start", "page_end", "purpose", "summary", "anchors"],
+        "properties": {
+          "sec_id": { "type": "string" },
+          "heading": { "type": "string" },
+          "level": { "type": "integer", "minimum": 1 },
+          "page_start": { "type": "integer", "minimum": 1 },
+          "page_end": { "type": "integer", "minimum": 1 },
+          "purpose": { "type": "string" },
+          "summary": { "type": "string" },
+          "method_conditions": { "type": "array", "items": { "type": "string" } },
+          "key_points": { "type": "array", "items": { "type": "string" } },
+          "transition_to_next": { "type": "string" },
+          "anchors": { "type": "array", "items": { "$ref": "#/$defs/anchor" } }
+        }
+      }
+    },
+    "key_findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "finding", "quantitative_evidence", "preconditions", "validity_boundary", "epistemic_status", "verification_mode", "anchors"],
+        "properties": {
+          "id": { "type": "string" },
+          "finding": { "type": "string" },
+          "quantitative_evidence": { "type": "string" },
+          "preconditions": { "type": "array", "items": { "type": "string" } },
+          "validity_boundary": { "type": "string" },
+          "epistemic_status": {
+            "type": "string",
+            "enum": ["reported", "inferred_from_source", "not_reported", "cannot_determine", "conflicting"]
+          },
+          "verification_mode": {
+            "type": "string",
+            "enum": ["machine_verified", "source_grounded_interpretive", "needs_human_review"]
+          },
+          "anchors": { "type": "array", "items": { "$ref": "#/$defs/anchor" } }
+        }
+      }
+    },
+    "knowledge_points": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "canonical_name", "aliases", "category", "definition", "verification_mode", "anchors"],
+        "properties": {
+          "id": { "type": "string" },
+          "canonical_name": { "type": "string" },
+          "aliases": { "type": "array", "items": { "type": "string" } },
+          "category": {
+            "type": "string",
+            "enum": ["concept", "variable", "method", "dataset", "metric", "equation", "material", "finding"]
+          },
+          "definition": { "type": "string" },
+          "units_or_domain": { "type": "string" },
+          "verification_mode": {
+            "type": "string",
+            "enum": ["machine_verified", "source_grounded_interpretive", "needs_human_review"]
+          },
+          "anchors": { "type": "array", "items": { "$ref": "#/$defs/anchor" } }
+        }
+      }
+    },
+    "unreported_items": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["item", "epistemic_status", "searched_probes", "impact_note"],
+        "properties": {
+          "item": { "type": "string" },
+          "epistemic_status": { "type": "string", "enum": ["not_reported", "cannot_determine"] },
+          "searched_probes": { "type": "array", "items": { "type": "string" } },
+          "impact_note": { "type": "string" }
+        }
+      }
+    },
+    "conflicts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["conflict_id", "description", "positions", "resolution_status"],
+        "properties": {
+          "conflict_id": { "type": "string" },
+          "description": { "type": "string" },
+          "positions": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["statement", "anchor"],
+              "properties": {
+                "statement": { "type": "string" },
+                "anchor": { "$ref": "#/$defs/anchor" }
+              }
+            }
+          },
+          "resolution_status": { "type": "string", "enum": ["unresolved_needs_human_review", "explained_by_scope_difference"] }
+        }
+      }
+    },
+    "sources": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["doc_id", "source_name", "status", "total_pages"],
+        "properties": {
+          "doc_id": { "type": "string" },
+          "source_name": { "type": "string" },
+          "status": { "type": "string" },
+          "backend": { "type": "string" },
+          "total_pages": { "type": "integer", "minimum": 0 },
+          "primary_language": { "type": "string" },
+          "dual_page_numbering": { "type": "boolean" },
+          "ocr_pages": { "type": "array", "items": { "type": "integer" } }
+        }
+      }
+    },
+    "uncertainty": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["topic", "reason", "severity", "human_action_needed"],
+        "properties": {
+          "topic": { "type": "string" },
+          "reason": { "type": "string" },
+          "severity": { "type": "string", "enum": ["low", "medium", "high"] },
+          "affected_anchors": { "type": "array", "items": { "type": "string" } },
+          "human_action_needed": { "type": "string" }
+        }
+      }
+    },
+    "change_records": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["stage", "action", "details"],
+        "properties": {
+          "stage": { "type": "string" },
+          "action": { "type": "string" },
+          "details": { "type": "string" }
+        }
+      }
+    }
+  }
+}

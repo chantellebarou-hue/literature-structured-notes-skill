@@ -1,0 +1,22 @@
+{
+  "schema_version": "paper-card-columns/v1",
+  "description": "Standardized column definitions for side-by-side multi-paper comparison CSVs exported by scripts/render_notes.py.",
+  "columns": [
+    { "name": "case_id", "purpose": "Unique case or paper tracking identifier" },
+    { "name": "status", "purpose": "Execution status (completed | partial | cannot_determine | failed)" },
+    { "name": "title", "purpose": "Exact title extracted from actual paper content" },
+    { "name": "authors", "purpose": "Author list or not_reported" },
+    { "name": "year", "purpose": "Publication year or not_reported" },
+    { "name": "venue", "purpose": "Journal, conference, or preprint server" },
+    { "name": "language", "purpose": "Detected source paper language" },
+    { "name": "research_question", "purpose": "Research problem, gap, and explicit hypotheses" },
+    { "name": "data_and_materials", "purpose": "Datasets, sample sizes (N), splits, materials, availability" },
+    { "name": "method_and_conditions", "purpose": "Method pipeline, key parameters, and required preconditions" },
+    { "name": "key_findings", "purpose": "Condition-bound quantitative and qualitative findings" },
+    { "name": "conclusions", "purpose": "Demonstrated conclusions and reasoning chain" },
+    { "name": "limitations_and_boundaries", "purpose": "Failure regimes, validity boundaries, threats to validity" },
+    { "name": "unreported_items", "purpose": "Explicitly absent details confirmed by corpus probe" },
+    { "name": "conflicts", "purpose": "Internal or label-vs-content contradictions with anchors" },
+    { "name": "uncertainty", "purpose": "OCR/garbled/figure-only caveats and human-review items" }
+  ]
+}

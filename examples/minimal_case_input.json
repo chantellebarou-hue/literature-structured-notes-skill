@@ -1,0 +1,32 @@
+{
+  "_notice": "SYNTHETIC ILLUSTRATIVE EXAMPLE ONLY — NOT A FORMAL EVALUATION CASE OR PREPARED ANSWER.",
+  "case_id": "example-synthetic-thermo-001",
+  "title": "Illustrative Synthetic Example: Thermal Conductivity of Porous Aerogels",
+  "output_language": "zh",
+  "materials": [
+    {
+      "path": "minimal_paper_excerpt.md",
+      "role": "primary_paper"
+    }
+  ],
+  "output_contract": {
+    "required_files": [
+      "/app/output/result.json",
+      "/app/output/structured_notes.md"
+    ],
+    "required_fields": [
+      "case_id",
+      "status",
+      "status_reason",
+      "paper_card",
+      "sections",
+      "key_findings",
+      "knowledge_points",
+      "unreported_items",
+      "conflicts",
+      "sources",
+      "uncertainty",
+      "change_records"
+    ]
+  }
+}
