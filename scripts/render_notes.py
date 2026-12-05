@@ -1,15 +1,19 @@
 #!/usr/bin/env python3
-"""Stage 6 (v3.0): Cryptographically-bound, contract-aware multi-format renderer.
+"""Stage 6 (v5.0): Cryptographically-bound, zero-truncation, bilingual & contract-aware renderer.
 
 Converts result.json (+ optional doc_index.json, case_plan.json, and verification_report.json)
-into reusable Markdown, Paper Card CSV, and Knowledge Points JSONL.
+into publication-grade reusable Markdown, horizontal Paper Card CSV, and searchable JSONL.
 
-Key R4 & R6 guarantees:
-  - Never trusts a stale/mismatched verification_report.json: checks both case_id and
-    exact SHA-256 of result.json bytes before emitting verified rates (writes 'stale_or_unverified'
-    otherwise, and never loads an unrequested default report during draft renders).
-  - Contract-aware missing-field label: distinguishes fields omitted by a custom output_contract
-    ('— (not in contract)') from scientific details genuinely absent from the paper ('not_reported').
+Key guarantees:
+  - Cryptographic report binding (R4): verifies exact case_id + result_sha256 before writing
+    verified metrics into YAML frontmatter; rejects stale/mismatched reports cleanly.
+  - Zero-truncation high-density Markdown (v4.1): renders full untruncated findings (including
+    quantitative evidence, preconditions, validity_boundary, and verbatim quotes), bilingual
+    headings matching target_output_language, dynamic custom/cross-paper sections, and a
+    retrievable source anchor/abbreviation index + independent re-verification block.
+  - Contract-aware honesty (R6): omits uncontracted boilerplate tables on strict custom schemas
+    with a concise single-line disclosure ('not requested by output_contract') instead of
+    cluttering the document with empty placeholder rows.
 """
 
 from __future__ import annotations
@@ -34,7 +38,7 @@ def _first_present(d: Dict[str, Any], keys: List[str], default: Any = None) -> A
     return default
 
 
-def _escape_md_cell(val: Any, max_len: int = 400) -> str:
+def _escape_md_cell(val: Any, max_len: Optional[int] = 400) -> str:
     if val is None:
         return "—"
     if isinstance(val, list):
@@ -43,23 +47,52 @@ def _escape_md_cell(val: Any, max_len: int = 400) -> str:
         else:
             txt = json.dumps(val, ensure_ascii=False)
     elif isinstance(val, dict):
-        txt = json.dumps(val, ensure_ascii=False)
+        if "summary" in val and isinstance(val["summary"], str):
+            txt = val["summary"]
+        else:
+            txt = json.dumps(val, ensure_ascii=False)
     else:
         txt = str(val)
     txt = common.collapse_whitespace(txt).replace("|", "\\|")
-    if len(txt) > max_len:
-        txt = txt[:max_len - 1] + "…"
+    if max_len is not None and len(txt) > max_len:
+        txt = txt[: max_len - 1] + "…"
     return txt or "—"
 
 
-def _format_evidence_ref(ev: Any) -> str:
+def _flatten_prose(val: Any) -> str:
+    """Format arbitrary JSON value cleanly as untruncated prose."""
+    if val is None:
+        return "—"
+    if isinstance(val, str):
+        return val.strip() or "—"
+    if isinstance(val, (int, float, bool)):
+        return str(val)
+    if isinstance(val, list):
+        if not val:
+            return "—"
+        if all(isinstance(x, (str, int, float, bool)) for x in val):
+            return "; ".join(str(x).strip() for x in val if str(x).strip()) or "—"
+        return "; ".join(_flatten_prose(x) for x in val)
+    if isinstance(val, dict):
+        for k in ("summary", "description", "statement", "text", "value"):
+            if isinstance(val.get(k), str) and val[k].strip():
+                return val[k].strip()
+        return json.dumps(val, ensure_ascii=False)
+    return str(val)
+
+
+def _format_evidence_ref(ev: Any, max_items: Optional[int] = 6) -> str:
     if not ev:
         return "—"
     if isinstance(ev, str):
         return ev
     if isinstance(ev, list):
-        parts = [_format_evidence_ref(x) for x in ev[:4]]
-        return "; ".join(p for p in parts if p and p != "—") or "—"
+        subset = ev if max_items is None else ev[:max_items]
+        parts = [_format_evidence_ref(x, max_items=None) for x in subset]
+        joined = "; ".join(p for p in parts if p and p != "—")
+        if max_items is not None and len(ev) > max_items:
+            joined += f" (+{len(ev) - max_items} more)"
+        return joined or "—"
     if isinstance(ev, dict):
         if isinstance(ev.get("anchor"), str) and ev["anchor"].strip():
             return ev["anchor"].strip()
@@ -69,26 +102,58 @@ def _format_evidence_ref(ev: Any) -> str:
         sec = ev.get("sec_id") or ev.get("section")
         pi = ev.get("para_idx") or ev.get("paragraph")
         el = ev.get("element_ref")
-        return common.format_anchor(str(did), pg if isinstance(pg, int) else None, str(sec) if sec else None, pi if isinstance(pi, int) else None, str(pp) if pp else None, str(el) if el else None)
+        return common.format_anchor(
+            str(did),
+            pg if isinstance(pg, int) else None,
+            str(sec) if sec else None,
+            pi if isinstance(pi, int) else None,
+            str(pp) if pp else None,
+            str(el) if el else None,
+        )
     return str(ev)
 
 
-def _extract_quote(item: Dict[str, Any]) -> str:
-    for k in ("verbatim_quote", "quote", "evidence_quote", "source_quote"):
-        if isinstance(item.get(k), str) and item[k].strip():
-            return item[k].strip()
-    for holder in ("evidence", "anchors", "sources", "source"):
+def _extract_anchor_quote_pairs(item: Dict[str, Any]) -> List[Tuple[str, str]]:
+    """Extract all (anchor_str, verbatim_quote) pairs from an item without dropping quotes."""
+    pairs: List[Tuple[str, str]] = []
+    seen: Set[Tuple[str, str]] = set()
+
+    def _add(anc_s: str, q_s: str) -> None:
+        a = anc_s.strip() if anc_s else ""
+        q = q_s.strip() if q_s else ""
+        if not a and not q:
+            return
+        key = (a, q)
+        if key not in seen:
+            seen.add(key)
+            pairs.append(key)
+
+    direct_q = _first_present(item, ["verbatim_quote", "quote", "evidence_quote", "source_quote"], "")
+    if isinstance(direct_q, str) and direct_q.strip():
+        _add(_format_evidence_ref(item), direct_q)
+
+    for holder in ("anchors", "evidence", "sources", "source", "anchor"):
         val = item.get(holder)
         if isinstance(val, dict):
-            q = _extract_quote(val)
-            if q:
-                return q
+            q = _first_present(val, ["verbatim_quote", "quote", "evidence_quote", "source_quote"], "")
+            _add(_format_evidence_ref(val), q if isinstance(q, str) else "")
         elif isinstance(val, list):
             for el in val:
                 if isinstance(el, dict):
-                    q = _extract_quote(el)
-                    if q:
-                        return q
+                    q = _first_present(el, ["verbatim_quote", "quote", "evidence_quote", "source_quote"], "")
+                    _add(_format_evidence_ref(el), q if isinstance(q, str) else "")
+                elif isinstance(el, str) and el.strip():
+                    _add(el, "")
+        elif isinstance(val, str) and val.strip():
+            _add(val, "")
+    return pairs
+
+
+def _extract_quote(item: Dict[str, Any]) -> str:
+    pairs = _extract_anchor_quote_pairs(item)
+    for _, q in pairs:
+        if q:
+            return q
     return ""
 
 
@@ -145,38 +210,125 @@ def _extract_contract_keys(case_plan: Optional[Dict[str, Any]]) -> Optional[Set[
     return None
 
 
+def _render_generic_value_md(val: Any, indent: int = 0) -> List[str]:
+    """Render arbitrary custom JSON subtrees cleanly as readable Markdown without truncating content."""
+    pad = "  " * indent
+    out: List[str] = []
+    if val is None or val == "" or val == [] or val == {}:
+        return out
+    if isinstance(val, (str, int, float, bool)):
+        out.append(f"{pad}- {val}" if indent > 0 else str(val))
+        return out
+    if isinstance(val, list):
+        for item in val:
+            if isinstance(item, dict):
+                title_k = _first_present(item, ["dimension", "aspect", "topic", "name", "title", "id", "metric", "equation", "label"])
+                if title_k:
+                    out.append(f"{pad}- **{title_k}**")
+                    for k, v in item.items():
+                        if v in (None, "", [], {}) or v == title_k:
+                            continue
+                        if k in ("anchors", "evidence", "anchor"):
+                            out.append(f"{pad}  - `{k}`: `{_format_evidence_ref(v)}`")
+                        elif isinstance(v, (dict, list)):
+                            out.append(f"{pad}  - **{k}:**")
+                            out.extend(_render_generic_value_md(v, indent + 2))
+                        else:
+                            out.append(f"{pad}  - **{k}:** {v}")
+                else:
+                    parts = [f"**{k}**: {_flatten_prose(v)}" for k, v in item.items() if v not in (None, "", [], {})]
+                    if parts:
+                        out.append(f"{pad}- " + " | ".join(parts))
+            else:
+                out.append(f"{pad}- {item}")
+        return out
+    if isinstance(val, dict):
+        for k, v in val.items():
+            if v in (None, "", [], {}):
+                continue
+            if k in ("anchors", "evidence", "anchor"):
+                out.append(f"{pad}- **{k}:** `{_format_evidence_ref(v)}`")
+            elif isinstance(v, (dict, list)):
+                out.append(f"{pad}- **{k}:**")
+                out.extend(_render_generic_value_md(v, indent + 1))
+            else:
+                out.append(f"{pad}- **{k}:** {v}")
+        return out
+    return [f"{pad}{val}"]
+
+
 def render_markdown(
     result: Dict[str, Any],
     result_sha256: str,
     doc_index: Optional[Dict[str, Any]] = None,
     ver_report: Optional[Dict[str, Any]] = None,
     case_plan: Optional[Dict[str, Any]] = None,
+    custom_md: Optional[str] = None,
 ) -> str:
-    """Render structured, cryptographically-bound Markdown notes from result.json."""
+    """Render publication-grade, zero-truncation, cryptographically-bound Markdown notes."""
     case_id = str(result.get("case_id", "unknown_case"))
     status = str(result.get("status", "unknown"))
+    status_reason = str(result.get("status_reason") or "").strip()
     card = result.get("paper_card") if isinstance(result.get("paper_card"), dict) else {}
     meta = result.get("metadata") if isinstance(result.get("metadata"), dict) else {}
-    doc0 = (doc_index or {}).get("documents", [{}])[0] if (doc_index and doc_index.get("documents")) else {}
+    docs_list = (doc_index or {}).get("documents", []) if doc_index else []
+    doc0 = docs_list[0] if docs_list else {}
 
     contract_keys = _extract_contract_keys(case_plan)
-
     bound_report, ver_status = _validate_report_binding(ver_report, case_id, result_sha256)
     vm = (bound_report or {}).get("summary_metrics", {})
+
+    lang = str(
+        result.get("output_language")
+        or (case_plan or {}).get("target_output_language")
+        or "zh"
+    ).lower()
+    is_zh = lang.startswith("zh")
+
+    def _lbl(zh_s: str, en_s: str) -> str:
+        return zh_s if is_zh else en_s
 
     title = (
         _first_present(card, ["title", "paper_title"])
         or _first_present(meta, ["title", "paper_title"])
-        or _first_present(result, ["title", "paper_title"])
+        or _first_present(result, ["actual_paper_title", "title", "paper_title"])
         or doc0.get("detected_title")
         or f"Structured Reading Notes ({case_id})"
     )
-    authors = _first_present(card, ["authors"]) or _first_present(meta, ["authors"]) or _first_present(result, ["authors"]) or _missing_field_label(["authors", "paper_card"], contract_keys)
-    year = _first_present(card, ["year", "publication_year"]) or _first_present(meta, ["year"]) or _first_present(result, ["year"]) or _missing_field_label(["year", "paper_card"], contract_keys)
-    venue = _first_present(card, ["venue", "journal"]) or _first_present(meta, ["venue"]) or _first_present(result, ["venue"]) or _missing_field_label(["venue", "paper_card"], contract_keys)
+    authors = (
+        _first_present(card, ["authors"])
+        or _first_present(meta, ["authors"])
+        or _first_present(result, ["authors"])
+        or _missing_field_label(["authors", "paper_card"], contract_keys)
+    )
+    year = (
+        _first_present(card, ["year", "publication_year"])
+        or _first_present(meta, ["year"])
+        or _first_present(result, ["year"])
+        or _missing_field_label(["year", "paper_card"], contract_keys)
+    )
+    venue = (
+        _first_present(card, ["venue", "journal"])
+        or _first_present(meta, ["venue"])
+        or _first_present(result, ["venue"])
+        or _missing_field_label(["venue", "paper_card"], contract_keys)
+    )
 
     anc_fm = _fmt_metric_fm(vm.get("anchor_valid_rate")) if bound_report else "unverified"
     q_fm = _fmt_metric_fm(vm.get("quote_verified_rate")) if bound_report else "unverified"
+
+    # Build clean header metadata line (omit ugly not-requested placeholders from the visible quote bar)
+    meta_chips = [
+        f"**Case ID:** `{case_id}`",
+        f"**Status:** `{status}`",
+        f"**Verification:** `{ver_status}`",
+    ]
+    if "not requested" not in str(authors):
+        meta_chips.append(f"**{_lbl('作者', 'Authors')}:** {_escape_md_cell(authors, 200)}")
+    if "not requested" not in str(year) or "not requested" not in str(venue):
+        y_show = year if "not requested" not in str(year) else "—"
+        v_show = venue if "not requested" not in str(venue) else "—"
+        meta_chips.append(f"**{_lbl('年份 / 出处', 'Year / Venue')}:** {y_show} / {v_show}")
 
     lines: List[str] = [
         "---",
@@ -193,20 +345,51 @@ def render_markdown(
         "",
         f"# {title}",
         "",
-        f"> **Case ID:** `{case_id}` | **Status:** `{status}` | **Verification:** `{ver_status}` | **Authors:** {_escape_md_cell(authors, 160)} | **Year / Venue:** {year} / {venue}",
+        "> " + " | ".join(meta_chips),
         "",
     ]
 
+    if status_reason:
+        lines.append(f"> **{_lbl('状态说明', 'Status Note')}:** {status_reason}")
+        lines.append("")
+
+    # Prominent Label-Mismatch Alert Banner if detected in result or doc_index
+    idx_alerts = (doc_index or {}).get("label_mismatch_alerts", []) if doc_index else []
+    if result.get("label_mismatch_detected") is True or idx_alerts:
+        lines.append(
+            f"> **⚠️ {_lbl('标签与实文件不一致警示（LABEL MISMATCH ALERT）', 'LABEL MISMATCH ALERT')}:** "
+            + _lbl(
+                "输入元数据标签与实际源文件内容不符，本笔记 100% 严格依据实际输入文本编写，拒绝按错误标签脑补。",
+                "Declared metadata labels disagree with actual source document content; these notes are grounded 100% in actual file text.",
+            )
+        )
+        for al in idx_alerts:
+            lines.append(f"> - `{al.get('label_key')}={al.get('declared_value')}`: {al.get('message')}")
+        lines.append("")
+
+    sec_no = 0
+
+    def _next_h2(zh_title: str, en_title: str) -> str:
+        nonlocal sec_no
+        sec_no += 1
+        return f"## {sec_no}. {_lbl(zh_title, en_title)}"
+
+    # Section: Executive Summary
     exec_sum = _first_present(result, ["executive_summary", "summary", "abstract_summary", "answer"])
     if isinstance(exec_sum, str) and exec_sum.strip():
-        lines.extend(["## 1. Executive Summary", "", exec_sum.strip(), ""])
+        lines.extend([_next_h2("核心摘要（Executive Summary）", "Executive Summary"), "", exec_sum.strip(), ""])
 
+    # Section: Multi-Paper Comparison Matrix + Individual Untruncated Cards (NO duplicate H2 numbering!)
     multi_cards = _first_present(result, ["paper_cards", "papers", "documents_summary"], [])
-    if isinstance(multi_cards, list) and len(multi_cards) >= 2 and all(isinstance(x, dict) for x in multi_cards):
+    has_multi_cards = isinstance(multi_cards, list) and len(multi_cards) >= 2 and all(isinstance(x, dict) for x in multi_cards)
+    if has_multi_cards:
         lines.extend([
-            "## 2. Multi-Paper Comparison Matrix (Comparable Fields)",
+            _next_h2("多篇论文横向对比矩阵（Multi-Paper Comparison Matrix）", "Multi-Paper Comparison Matrix (Comparable Fields)"),
             "",
-            "| Paper / Doc | Research Question | Data & Materials | Method & Preconditions | Key Findings | Limitations |",
+            _lbl(
+                "| 论文 | 研究问题 | 数据与材料 | 方法与前置条件 | 核心发现 | 局限与边界 |",
+                "| Paper / Doc | Research Question | Data & Materials | Method & Preconditions | Key Findings | Limitations |",
+            ),
             "|---|---|---|---|---|---|",
         ])
         for mc in multi_cards:
@@ -217,108 +400,207 @@ def render_markdown(
             kf = _first_present(mc, ["key_findings_summary", "key_findings", "main_findings"], _missing_field_label(["key_findings_summary"], contract_keys))
             lm = _first_present(mc, ["limitations_and_boundaries", "limitations"], _missing_field_label(["limitations_and_boundaries"], contract_keys))
             lines.append(
-                f"| **{_escape_md_cell(p_title, 90)}** | {_escape_md_cell(rq, 200)} | {_escape_md_cell(dm, 180)} | "
-                f"{_escape_md_cell(mt, 200)} | {_escape_md_cell(kf, 220)} | {_escape_md_cell(lm, 180)} |"
+                f"| **{_escape_md_cell(p_title, 110)}** | {_escape_md_cell(rq, 260)} | {_escape_md_cell(dm, 240)} | "
+                f"{_escape_md_cell(mt, 260)} | {_escape_md_cell(kf, 300)} | {_escape_md_cell(lm, 240)} |"
             )
         lines.append("")
+        # Full untruncated per-paper cards right underneath so zero details are clipped!
+        for idx_p, mc in enumerate(multi_cards, start=1):
+            p_title = _first_present(mc, ["title", "doc_id", "paper_id", "name"], f"Paper {idx_p}")
+            p_auth = _first_present(mc, ["authors"], "")
+            p_yr = _first_present(mc, ["year", "publication_year"], "")
+            p_vn = _first_present(mc, ["venue", "journal"], "")
+            lines.append(f"### {sec_no}.{idx_p} {p_title}")
+            meta_p = [x for x in [f"**{_lbl('作者', 'Authors')}:** {_flatten_prose(p_auth)}" if p_auth else "", f"**{_lbl('年份', 'Year')}:** {p_yr}" if p_yr else "", f"**{_lbl('出处', 'Venue')}:** {p_vn}" if p_vn else ""] if x]
+            if meta_p:
+                lines.append(" | ".join(meta_p))
+            lines.append("")
+            for lbl_zh, lbl_en, keys in [
+                ("研究问题", "Research Question", ["research_question", "research_problem", "problem_statement"]),
+                ("数据与材料", "Data & Materials", ["data_and_materials", "datasets", "data", "materials"]),
+                ("方法与实验条件", "Method & Preconditions", ["method_and_conditions", "methodology", "methods", "method"]),
+                ("核心发现摘要", "Key Findings Summary", ["key_findings_summary", "main_findings", "findings_summary"]),
+                ("核心结论", "Conclusions", ["conclusions", "conclusion"]),
+                ("局限性与适用边界", "Limitations & Validity Boundaries", ["limitations_and_boundaries", "limitations"]),
+            ]:
+                val = _first_present(mc, keys)
+                if val is None:
+                    continue
+                if isinstance(val, dict):
+                    txt = _flatten_prose(val)
+                    anc = _format_evidence_ref(_first_present(val, ["anchors", "evidence", "anchor", "source"]))
+                    vm_s = val.get("verification_mode") or val.get("epistemic_status") or ""
+                    tail = f" (`{anc}`{f', {vm_s}' if vm_s else ''})" if anc != "—" else (f" (`{vm_s}`)" if vm_s else "")
+                    lines.append(f"- **{_lbl(lbl_zh, lbl_en)}:** {txt}{tail}")
+                else:
+                    lines.append(f"- **{_lbl(lbl_zh, lbl_en)}:** {_flatten_prose(val)}")
+            lines.append("")
 
+    # Section: Single-Paper Card (skip if multi_cards already rendered AND no distinct top-level paper_card;
+    # on strict custom contracts where none of the 6 card keys exist, emit concise 1-line honesty note instead of empty rows!)
     card_src = card if card else result
-    lines.extend([
-        "## 2. Structured Paper Card (Comparable Fields)",
-        "",
-        "| Dimension | Structured Content | Primary Anchor | Verification Mode |",
-        "|---|---|---|---|",
-    ])
     card_rows = [
-        ("Research Question & Hypotheses", ["research_question", "research_problem", "problem_statement"]),
-        ("Data & Materials", ["data_and_materials", "datasets", "data", "materials"]),
-        ("Method & Preconditions", ["method_and_conditions", "methodology", "methods", "method"]),
-        ("Key Findings (Condition-Bound)", ["key_findings_summary", "main_findings", "findings_summary"]),
-        ("Core Conclusions", ["conclusions", "conclusion"]),
-        ("Limitations & Validity Boundaries", ["limitations_and_boundaries", "limitations"]),
+        ("研究问题与核心假设", "Research Question & Hypotheses", ["research_question", "research_problem", "problem_statement", "core_problem"]),
+        ("数据与实验材料", "Data & Materials", ["data_and_materials", "datasets", "data", "materials", "datasets_and_materials"]),
+        ("方法设计与前置条件", "Method & Preconditions", ["method_and_conditions", "methodology", "methods", "method"]),
+        ("核心发现（条件绑定）", "Key Findings (Condition-Bound)", ["key_findings_summary", "main_findings", "findings_summary"]),
+        ("核心结论", "Core Conclusions", ["conclusions", "conclusion"]),
+        ("局限性与适用边界", "Limitations & Validity Boundaries", ["limitations_and_boundaries", "limitations", "limitations_and_caveats"]),
     ]
-    for label, keys in card_rows:
-        val = _first_present(card_src, keys)
-        if isinstance(val, dict):
-            content = _first_present(val, ["summary", "description", "statement", "text", "value"], val)
-            anc = _format_evidence_ref(_first_present(val, ["anchors", "evidence", "anchor", "source"]))
-            vmode = val.get("verification_mode") or val.get("epistemic_status") or "source_grounded"
-        elif val is not None:
-            content = val
-            anc = "—"
-            vmode = "source_grounded"
-        else:
-            content = _missing_field_label(keys + ["paper_card"], contract_keys)
-            anc = "—"
-            vmode = "not_in_contract" if "not requested" in str(content) else "not_reported"
-        lines.append(f"| **{label}** | {_escape_md_cell(content, 450)} | `{_escape_md_cell(anc, 120)}` | `{vmode}` |")
-    lines.append("")
+    present_card_dims = [row for row in card_rows if _first_present(card_src, row[2]) is not None]
+    if not has_multi_cards:
+        if present_card_dims or contract_keys is None:
+            lines.extend([_next_h2("结构化论文卡片（Structured Paper Card）", "Structured Paper Card (Comparable Fields)"), ""])
+            for lbl_zh, lbl_en, keys in card_rows:
+                val = _first_present(card_src, keys)
+                if val is None and contract_keys is not None and not any(k in contract_keys for k in keys + ["paper_card"]):
+                    continue
+                if isinstance(val, dict):
+                    content = _flatten_prose(val)
+                    anc = _format_evidence_ref(_first_present(val, ["anchors", "evidence", "anchor", "source"]))
+                    vmode = val.get("verification_mode") or val.get("epistemic_status") or "source_grounded"
+                    qs = _extract_anchor_quote_pairs(val)
+                elif val is not None:
+                    content = _flatten_prose(val)
+                    anc = "—"
+                    vmode = "source_grounded"
+                    qs = []
+                else:
+                    content = _missing_field_label(keys + ["paper_card"], contract_keys)
+                    anc = "—"
+                    vmode = "not_in_contract" if "not requested" in str(content) else "not_reported"
+                    qs = []
+                lines.append(f"- **{_lbl(lbl_zh, lbl_en)}** (`{vmode}`): {content}")
+                if anc != "—":
+                    lines.append(f"  - *{_lbl('锚点', 'Anchors')}:* `{anc}`")
+                for qa, qq in qs[:2]:
+                    if qq:
+                        lines.append(f'  - *{_lbl("原文引文", "Verbatim Quote")}:* "{qq}"' + (f" (`{qa}`)" if qa else ""))
+            if contract_keys is not None and len(present_card_dims) < len(card_rows):
+                lines.append("")
+                lines.append(
+                    f"> *{_lbl('契约说明：未列出的标准论文卡片字段属于', 'Contract Note: omitted standard paper-card fields were')} `not requested by output_contract`{_lbl('，并非原文未报告。', ' (not missing from source).')}*"
+                )
+            lines.append("")
+        elif contract_keys is not None:
+            # Strict custom schema with no paper_card keys: crisp 1-line disclosure (satisfies R6 honesty without ugly empty tables!)
+            lines.append(
+                f"> *{_lbl('契约说明：本案例为严格自定义 Schema，标准论文卡片字段属于', 'Contract Note: strict custom schema — standard paper-card fields are')} `not requested by output_contract`{_lbl('，下文按实际契约字段完整呈现。', '; all contracted fields are rendered in full below.')}*"
+            )
+            lines.append("")
 
+    # Section: Cross-Paper Comparison / Synthesis (if present in result.json — NEVER drop this!)
+    comp_val = _first_present(result, ["comparison", "cross_paper_comparison", "cross_paper_synthesis", "synthesis"])
+    if comp_val is not None:
+        lines.extend([_next_h2("跨篇综合与机制对照（Cross-Paper Comparison）", "Cross-Paper Comparison & Synthesis"), ""])
+        lines.extend(_render_generic_value_md(comp_val, indent=0))
+        lines.append("")
+
+    # Section: Native Section-Aligned Notes
     sections = _first_present(result, ["sections", "section_summaries", "section_notes", "chapter_summaries"], [])
     if isinstance(sections, list) and sections:
-        lines.extend(["## 3. Section-Aligned Notes (Original Paper Skeleton)", ""])
+        lines.extend([_next_h2("原生章节逐节笔记（Section-Aligned Notes）", "Section-Aligned Notes (Original Paper Skeleton)"), ""])
         for sec in sections:
             if not isinstance(sec, dict):
                 continue
+            doc_tag = f"[{sec['doc_id']}] " if (has_multi_cards and sec.get("doc_id")) else ""
             sid = sec.get("sec_id") or sec.get("section_id") or ""
             hd = sec.get("heading") or sec.get("title") or sec.get("section") or sid or "Section"
             pages = sec.get("pages") or (f"p.{sec['page_start']}-{sec['page_end']}" if sec.get("page_start") else "")
-            lines.append(f"### {sid} {hd} {f'({pages})' if pages else ''}".strip())
+            lines.append(f"### {doc_tag}{sid} {hd} {f'({pages})' if pages else ''}".strip())
             lines.append("")
-            for field_label, fkeys in [
-                ("Logical Role / Purpose", ["purpose", "logical_role", "objective"]),
-                ("Core Summary", ["summary", "key_content", "content"]),
-                ("Methods / Conditions", ["method_conditions", "conditions", "methods"]),
-                ("Key Points", ["key_points", "takeaways", "results"]),
-                ("Transition / Link to Next Section", ["transition_to_next", "leads_to", "connection"]),
+            for lbl_zh, lbl_en, fkeys in [
+                ("逻辑定位 / 目的", "Logical Role / Purpose", ["purpose", "logical_role", "objective"]),
+                ("核心内容摘要", "Core Summary", ["summary", "key_content", "content"]),
+                ("方法与实验条件", "Methods / Conditions", ["method_conditions", "conditions", "methods"]),
+                ("核心要点", "Key Points", ["key_points", "takeaways", "results"]),
+                ("承上启下关系", "Transition to Next Section", ["transition_to_next", "leads_to", "connection"]),
             ]:
                 fv = _first_present(sec, fkeys)
                 if fv is None:
                     continue
                 if isinstance(fv, list):
-                    lines.append(f"- **{field_label}:**")
+                    lines.append(f"- **{_lbl(lbl_zh, lbl_en)}:**")
                     for sub in fv:
-                        lines.append(f"  - {_escape_md_cell(sub, 500)}")
+                        lines.append(f"  - {_flatten_prose(sub)}")
                 else:
-                    lines.append(f"- **{field_label}:** {fv}")
-            anc = _format_evidence_ref(_first_present(sec, ["anchors", "evidence", "anchor", "sources"]))
-            if anc != "—":
-                lines.append(f"- **Anchors:** `{anc}`")
-            q = _extract_quote(sec)
-            if q:
-                lines.append(f'- **Verbatim Quote:** "{q}"')
+                    lines.append(f"- **{_lbl(lbl_zh, lbl_en)}:** {_flatten_prose(fv)}")
+            aq_pairs = _extract_anchor_quote_pairs(sec)
+            if aq_pairs:
+                ancs_only = "; ".join(a for a, _ in aq_pairs if a)
+                if ancs_only:
+                    lines.append(f"- **{_lbl('原文锚点', 'Anchors')}:** `{ancs_only}`")
+                for qa, qq in aq_pairs:
+                    if qq:
+                        lines.append(f'- **{_lbl("原文引文", "Verbatim Quote")}**' + (f" (`{qa}`)" if qa else "") + f': "{qq}"')
             lines.append("")
 
+    # Section: Condition-Bound Key Findings (Quick-Scan Table + FULL UNTRUNCATED Finding Cards!)
     findings = _first_present(result, ["key_findings", "findings", "claims"], [])
     if isinstance(findings, list) and findings:
         lines.extend([
-            "## 4. Condition-Bound Key Findings & Evidence Ledger",
+            _next_h2("条件绑定关键发现与证据台账（Condition-Bound Key Findings）", "Condition-Bound Key Findings & Evidence Ledger"),
             "",
-            "| ID | Finding / Claim | Quantitative Evidence | Preconditions & Scope | Source Anchor | Verification |",
-            "|---|---|---|---|---|---|",
+            _lbl(
+                "| ID | 关键发现速览 | 主锚点 | 验证等级 |",
+                "| ID | Finding Summary | Primary Anchor | Verification |",
+            ),
+            "|---|---|---|---|",
         ])
         for idx, f in enumerate(findings, start=1):
             if not isinstance(f, dict):
-                lines.append(f"| F{idx} | {_escape_md_cell(f)} | — | — | — | — |")
+                lines.append(f"| `F{idx}` | {_escape_md_cell(f, 200)} | — | — |")
                 continue
             fid = f.get("id") or f.get("finding_id") or f"F{idx}"
             claim = _first_present(f, ["finding", "claim", "statement", "summary"], "—")
-            quant = _first_present(f, ["quantitative_evidence", "metrics", "value", "numbers"], "—")
-            precond = _first_present(f, ["preconditions", "conditions", "assumptions", "validity_boundary", "scope"], "not_reported")
-            anc = _format_evidence_ref(_first_present(f, ["anchors", "evidence", "anchor", "sources"]))
+            anc = _format_evidence_ref(_first_present(f, ["anchors", "evidence", "anchor", "sources"]), max_items=2)
             vtier = f.get("verification_mode") or f.get("epistemic_status") or "source_grounded"
-            lines.append(
-                f"| `{fid}` | {_escape_md_cell(claim, 280)} | {_escape_md_cell(quant, 180)} | "
-                f"{_escape_md_cell(precond, 240)} | `{_escape_md_cell(anc, 120)}` | `{vtier}` |"
-            )
+            lines.append(f"| `{fid}` | {_escape_md_cell(claim, 160)} | `{_escape_md_cell(anc, 110)}` | `{vtier}` |")
         lines.append("")
 
+        # Untruncated detailed finding cards (ZERO ellipsis clipping of numbers, formulas, boundaries, or quotes!)
+        for idx, f in enumerate(findings, start=1):
+            if not isinstance(f, dict):
+                continue
+            fid = f.get("id") or f.get("finding_id") or f"F{idx}"
+            doc_pfx = f"[{f['doc_id']}] " if (has_multi_cards and f.get("doc_id")) else ""
+            claim = _flatten_prose(_first_present(f, ["finding", "claim", "statement", "summary"], "—"))
+            quant = _flatten_prose(_first_present(f, ["quantitative_evidence", "metrics", "value", "numbers"], "—"))
+            precond = _first_present(f, ["preconditions", "conditions", "assumptions", "scope"], None)
+            vbound = _first_present(f, ["validity_boundary", "boundary", "limitations"], None)
+            ep_st = f.get("epistemic_status") or "reported"
+            v_mode = f.get("verification_mode") or "source_grounded"
+            lines.append(f"### {doc_pfx}{fid} (`{ep_st}` / `{v_mode}`)")
+            lines.append(f"- **{_lbl('核心论断', 'Claim')}:** {claim}")
+            if quant and quant != "—":
+                lines.append(f"- **{_lbl('定量证据', 'Quantitative Evidence')}:** {quant}")
+            if precond is not None:
+                if isinstance(precond, list) and precond:
+                    lines.append(f"- **{_lbl('前置条件与实验范围', 'Preconditions & Scope')}:** " + "; ".join(_flatten_prose(x) for x in precond))
+                else:
+                    lines.append(f"- **{_lbl('前置条件与实验范围', 'Preconditions & Scope')}:** {_flatten_prose(precond)}")
+            if vbound is not None:
+                lines.append(f"- **{_lbl('适用边界', 'Validity Boundary')}:** {_flatten_prose(vbound)}")
+            aq_pairs = _extract_anchor_quote_pairs(f)
+            if aq_pairs:
+                lines.append(f"- **{_lbl('原文回链证据', 'Source Evidence')}:**")
+                for qa, qq in aq_pairs:
+                    if qq:
+                        lines.append(f'  - `{qa or "anchor"}`: "{qq}"')
+                    elif qa:
+                        lines.append(f"  - `{qa}`")
+            lines.append("")
+
+    # Section: Canonical Knowledge Points
     kps = _first_present(result, ["knowledge_points", "glossary", "concepts", "terms"], [])
     if isinstance(kps, list) and kps:
         lines.extend([
-            "## 5. Canonicalized Knowledge Points & Terminology",
+            _next_h2("规范化知识点与术语表（Canonical Knowledge Points）", "Canonicalized Knowledge Points & Terminology"),
             "",
-            "| ID | Canonical Term / Concept | Aliases / Symbols | Category | Definition / Role | Anchor |",
+            _lbl(
+                "| ID | 规范术语 | 别名/缩写 | 类别 | 定义与作用（完整） | 原文锚点 |",
+                "| ID | Canonical Term | Aliases / Symbols | Category | Definition / Role | Anchor |",
+            ),
             "|---|---|---|---|---|---|",
         ])
         for idx, kp in enumerate(kps, start=1):
@@ -329,18 +611,49 @@ def render_markdown(
             aliases = _first_present(kp, ["aliases", "abbreviations", "symbol"], "—")
             cat = _first_present(kp, ["category", "type", "kind"], "concept")
             defn = _first_present(kp, ["definition", "statement", "description", "summary"], "—")
-            anc = _format_evidence_ref(_first_present(kp, ["anchors", "evidence", "anchor", "sources"]))
+            unit_dom = _first_present(kp, ["units_or_domain"], "")
+            defn_full = f"{_flatten_prose(defn)} ({unit_dom})" if unit_dom else _flatten_prose(defn)
+            anc = _format_evidence_ref(_first_present(kp, ["anchors", "evidence", "anchor", "sources"]), max_items=3)
             lines.append(
-                f"| `{kid}` | **{_escape_md_cell(name, 100)}** | {_escape_md_cell(aliases, 100)} | "
-                f"`{cat}` | {_escape_md_cell(defn, 300)} | `{_escape_md_cell(anc, 120)}` |"
+                f"| `{kid}` | **{_escape_md_cell(name, None)}** | {_escape_md_cell(aliases, None)} | "
+                f"`{cat}` | {_escape_md_cell(defn_full, None)} | `{_escape_md_cell(anc, None)}` |"
             )
         lines.append("")
 
+    # Section: Any Additional Custom Top-Level Fields (e.g. equations, scaling_equations, notation, tables, custom schemas)
+    handled_keys = {
+        "case_id", "status", "status_reason", "output_language", "title", "paper_title", "actual_paper_title",
+        "authors", "year", "publication_year", "venue", "journal", "language", "metadata",
+        "label_mismatch_detected", "documents_order",
+        "executive_summary", "summary", "abstract_summary", "answer",
+        "paper_card", "paper_cards", "papers", "documents_summary",
+        "research_question", "research_problem", "problem_statement", "core_problem",
+        "data_and_materials", "datasets", "data", "materials", "datasets_and_materials",
+        "method_and_conditions", "methodology", "methods", "method",
+        "key_findings_summary", "main_findings", "findings_summary",
+        "conclusions", "conclusion", "limitations_and_boundaries", "limitations", "limitations_and_caveats",
+        "comparison", "cross_paper_comparison", "cross_paper_synthesis", "synthesis",
+        "sections", "section_summaries", "section_notes", "chapter_summaries",
+        "key_findings", "findings", "claims",
+        "knowledge_points", "glossary", "concepts", "terms",
+        "unreported_items", "not_reported", "conflicts", "discrepancies",
+        "uncertainty", "uncertainties", "sources", "change_records",
+    }
+    extra_keys = [k for k, v in result.items() if k not in handled_keys and v not in (None, "", [], {})]
+    if extra_keys:
+        lines.extend([_next_h2("补充契约字段（Additional Contracted Fields）", "Additional Contracted Fields"), ""])
+        for ek in extra_keys:
+            lines.append(f"### `{ek}`")
+            lines.extend(_render_generic_value_md(result[ek], indent=0))
+            lines.append("")
+
+    # Section: Boundaries, Unreported Items, Conflicts & Uncertainty
     unreported = _first_present(result, ["unreported_items", "not_reported"], [])
     conflicts = _first_present(result, ["conflicts", "discrepancies"], [])
     uncertainty = _first_present(result, ["uncertainty", "uncertainties"], [])
-    lines.extend(["## 6. Boundaries, Unreported Items, Conflicts & Uncertainty", ""])
-    lines.append("### Unreported Items (`not_reported`)")
+    lines.extend([_next_h2("研究边界、未报告项、冲突与不确定性", "Boundaries, Unreported Items, Conflicts & Uncertainty"), ""])
+
+    lines.append(f"### {_lbl('原文未报告项', 'Unreported Items')} (`not_reported`)")
     if unreported:
         for u in unreported if isinstance(unreported, list) else [unreported]:
             if isinstance(u, dict):
@@ -350,35 +663,38 @@ def render_markdown(
                 impact = u.get("impact_note") or u.get("reason") or ""
                 line = f"- **{item_txt}** (`{est}`)"
                 if probes:
-                    line += f" — *Searched:* `{probes}`"
+                    line += f" — *{_lbl('已检索词', 'Searched')}:* `{probes}`"
                 if impact:
-                    line += f" — *Impact:* {impact}"
+                    line += f" — *{_lbl('影响说明', 'Impact')}:* {impact}"
                 lines.append(line)
             else:
-                lines.append(f"- {_escape_md_cell(u, 450)}")
+                lines.append(f"- {_flatten_prose(u)}")
     else:
-        lines.append("- None explicitly flagged.")
+        lines.append(f"- {_lbl('未发现额外显式缺失项。', 'None explicitly flagged.')}")
     lines.append("")
 
-    lines.append("### Material / Internal Conflicts (`conflicting`)")
-    if conflicts:
-        for c in conflicts if isinstance(conflicts, list) else [conflicts]:
-            if isinstance(c, dict):
-                cid_c = c.get("conflict_id") or c.get("id") or "Conflict"
-                desc = c.get("description") or c.get("summary") or str(c)
-                res_st = c.get("resolution_status") or "unresolved"
-                lines.append(f"- **{cid_c}** (`{res_st}`): {desc}")
-                for pos in c.get("positions") or []:
-                    if isinstance(pos, dict):
-                        anc_s = _format_evidence_ref(pos.get("anchor"))
-                        lines.append(f"  - {pos.get('statement', '')} (`{anc_s}`)")
-            else:
-                lines.append(f"- {_escape_md_cell(c, 500)}")
-    else:
-        lines.append("- No internal or cross-material conflicts detected.")
-    lines.append("")
+    if conflicts or contract_keys is None:
+        lines.append(f"### {_lbl('材料内部 / 跨材料冲突', 'Material / Internal Conflicts')} (`conflicting`)")
+        if conflicts:
+            for c in conflicts if isinstance(conflicts, list) else [conflicts]:
+                if isinstance(c, dict):
+                    cid_c = c.get("conflict_id") or c.get("id") or "Conflict"
+                    desc = c.get("description") or c.get("summary") or str(c)
+                    res_st = c.get("resolution_status") or "unresolved"
+                    lines.append(f"- **{cid_c}** (`{res_st}`): {desc}")
+                    for pos in c.get("positions") or []:
+                        if isinstance(pos, dict):
+                            anc_s = _format_evidence_ref(pos.get("anchor"))
+                            pq = _extract_quote(pos)
+                            q_tail = f' — "{pq}"' if pq else ""
+                            lines.append(f"  - {pos.get('statement', '')} (`{anc_s}`){q_tail}")
+                else:
+                    lines.append(f"- {_flatten_prose(c)}")
+        else:
+            lines.append(f"- {_lbl('未检出内部或跨材料数值/结论冲突。', 'No internal or cross-material conflicts detected.')}")
+        lines.append("")
 
-    lines.append("### Uncertainty & Human-Review Flags (`cannot_determine` / `needs_human_review`)")
+    lines.append(f"### {_lbl('不确定性与人工复核提示', 'Uncertainty & Human-Review Flags')} (`cannot_determine` / `needs_human_review`)")
     if uncertainty:
         for unc in uncertainty if isinstance(uncertainty, list) else [uncertainty]:
             if isinstance(unc, dict):
@@ -389,18 +705,79 @@ def render_markdown(
                 aff = ", ".join(str(x) for x in (unc.get("affected_anchors") or []))
                 line = f"- **{topic}** (`severity={sev}`): {reason}"
                 if aff:
-                    line += f" — *Anchors:* `{aff}`"
+                    line += f" — *{_lbl('涉及锚点', 'Anchors')}:* `{aff}`"
                 if action:
-                    line += f" — *Human Action:* {action}"
+                    line += f" — *{_lbl('建议人工复核', 'Human Action')}:* {action}"
                 lines.append(line)
             else:
-                lines.append(f"- {_escape_md_cell(unc, 500)}")
+                lines.append(f"- {_flatten_prose(unc)}")
     else:
-        lines.append("- None reported.")
+        lines.append(f"- {_lbl('无额外不确定性告警。', 'None reported.')}")
     lines.append("")
 
-    lines.extend(["## 7. Automated Verification Summary", ""])
+    # Optional Task-Specific Custom Sections (from /app/work/custom_sections.md — never overwritten by template!)
+    if custom_md and custom_md.strip():
+        lines.extend([_next_h2("任务定制补充分析（Task-Specific Analysis）", "Task-Specific Supplementary Analysis"), "", custom_md.strip(), ""])
+
+    # Section: Retrievable Source Elements, Key Reconstructed Tables & Abbreviation Index (auto-derived from doc_index.json)
+    if docs_list:
+        has_any_elem = any(
+            d.get("detected_abbreviations") or d.get("tables") or d.get("figures") or d.get("equations")
+            for d in docs_list
+        )
+        if has_any_elem:
+            lines.extend([_next_h2("原文可检索要素、核心原表与缩写索引（Source Index）", "Retrievable Source Elements, Key Tables & Abbreviations Index"), ""])
+            for d in docs_list:
+                did = d.get("doc_id", "doc")
+                lines.append(
+                    f"### `[{did}]` {d.get('source_name', '')} "
+                    f"(`backend={d.get('backend')}`, `pages={d.get('total_pages')}`, `sections={len(d.get('sections', []))}`, `paras={d.get('total_paragraphs')}`)"
+                )
+                abbrs = d.get("detected_abbreviations") or []
+                if abbrs:
+                    abbr_str = "; ".join(f"`{a['abbreviation']}` = {a['expansion']} ({a['anchor']})" for a in abbrs[:25])
+                    lines.append(f"- **{_lbl('原文缩写速查', 'Abbreviations')}:** {abbr_str}")
+                tabs = [t for t in (d.get("tables") or []) if t.get("sec_id") != "S_References"]
+                if tabs:
+                    t_items = [
+                        f"`{t['anchor']}` ({t.get('row_count', '?')}x{t.get('col_count', '?')}, `{t.get('table_quality', 'ok')}`)"
+                        + (f": {t['caption'][:120]}" if t.get("caption") else "")
+                        for t in tabs[:12]
+                    ]
+                    lines.append(f"- **{_lbl('表格目录', 'Tables')}:** " + "; ".join(t_items))
+                figs = d.get("figures") or []
+                if figs:
+                    f_items = [f"`{fg['anchor']}`: {fg['caption'][:120]}" for fg in figs[:12]]
+                    lines.append(f"- **{_lbl('图注目录', 'Figures')}:** " + "; ".join(f_items))
+                eqs = d.get("equations") or []
+                if eqs:
+                    e_items = [f"`{eq['anchor']}`: {eq['text'][:90]}" for eq in eqs[:12]]
+                    lines.append(f"- **{_lbl('关键公式索引', 'Key Equations')}:** " + "; ".join(e_items))
+                if d.get("figure_formula_gaps"):
+                    lines.append(f"- **{_lbl('图表/公式抽取缺口提示', 'Figure/Formula Extraction Gaps')}:** " + "; ".join(d["figure_formula_gaps"][:6]))
+                # Embed up to 4 clean, compact quality-gated reconstructed source tables verbatim (0 extra LLM tokens, 0 hallucination!)
+                clean_tabs = [
+                    t for t in tabs
+                    if t.get("markdown")
+                    and t.get("table_quality", "ok") in ("ok", "reconstructed_visual_ok", "reconstructed_multilevel_verify_raw")
+                    and 2 <= int(t.get("row_count") or 0) <= 22
+                    and 2 <= int(t.get("col_count") or 0) <= 10
+                ]
+                if clean_tabs:
+                    lines.append("")
+                    for ct in clean_tabs[:4]:
+                        cap_s = f" — {ct['caption'][:140]}" if ct.get("caption") else ""
+                        lines.append(f"#### {_lbl('原表保真快照', 'Reconstructed Source Table')}: `{ct['anchor']}` (`{ct.get('table_quality', 'ok')}`){cap_s}")
+                        lines.append("")
+                        lines.append(ct["markdown"].strip())
+                        lines.append("")
+                lines.append("")
+
+    # Section: Independent Verification & Auditability Summary
+    lines.extend([_next_h2("自动化核验与独立复核清单（Verification & Auditability）", "Automated Verification & Independent Audit Summary"), ""])
     if bound_report:
+        wsev = vm.get("warning_counts_by_severity") or bound_report.get("warning_counts_by_severity") or {}
+        wsev_str = f"high={wsev.get('high', 0)}, medium={wsev.get('medium', 0)}, low={wsev.get('low', 0)}" if wsev else str(vm.get("warning_count", 0))
         lines.extend([
             f"- **Bound Result SHA-256:** `{result_sha256}`",
             f"- **Verifier Passed:** `{bound_report.get('passed')}`",
@@ -409,11 +786,14 @@ def render_markdown(
             f"- **Quote Text Hits (literal text match only):** `{_fmt_metric_fm(vm.get('quote_verified_rate'))}` ({vm.get('total_quotes')} total)",
             f"- **Numeric Grounding Rate:** `{_fmt_metric_fm(vm.get('numeric_grounding_rate'))}` ({vm.get('numbers_checked')} checked)",
             f"- **Section Coverage / Order Fidelity:** `{_fmt_metric_fm(vm.get('section_coverage_rate'))}` / `{_fmt_metric_fm(vm.get('section_order_fidelity'))}`",
+            f"- **Precondition Binding Rate:** `{_fmt_metric_fm(vm.get('precondition_binding_rate'))}`",
+            f"- **Warnings by Severity:** `{wsev_str}`",
+            f"- **{_lbl('独立复核命令', 'Independent Re-Verification CLI')}:** `python3 scripts/verify_notes.py --result result.json --index doc_index.json --plan case_plan.json --output-dir . --strict --verify-rendered`",
             "",
         ])
     else:
         lines.extend([
-            f"- **Verification Status:** `{ver_status}` (run `verify_notes.py --strict` and re-render with `--report` to bind verified metrics).",
+            f"- **Verification Status:** `{ver_status}` (run `finalize_notes.py` or `verify_notes.py --strict` and re-render with `--report` to bind verified metrics).",
             "",
         ])
 
@@ -452,7 +832,7 @@ def export_paper_card_csv(
         return {
             "case_id": result.get("case_id", ""),
             "status": src_card.get("status") or result.get("status", ""),
-            "title": _flat(_first_present(src_card, ["title", "paper_title"]) or _first_present(meta, ["title"]) or fallback_doc.get("detected_title"), ["title"]),
+            "title": _flat(_first_present(src_card, ["title", "paper_title", "actual_paper_title"]) or _first_present(meta, ["title"]) or fallback_doc.get("detected_title"), ["title"]),
             "authors": _flat(_first_present(src_card, ["authors"]) or _first_present(meta, ["authors"]), ["authors"]),
             "year": _flat(_first_present(src_card, ["year", "publication_year"]) or _first_present(meta, ["year"]), ["year"]),
             "venue": _flat(_first_present(src_card, ["venue", "journal"]) or _first_present(meta, ["venue"]), ["venue"]),
@@ -517,7 +897,8 @@ def export_knowledge_jsonl(result: Dict[str, Any], jsonl_path: Path) -> int:
                 "category": "finding",
                 "statement": _first_present(f, ["finding", "claim", "statement", "summary"]),
                 "quantitative_evidence": _first_present(f, ["quantitative_evidence", "metrics", "value"]),
-                "preconditions": _first_present(f, ["preconditions", "conditions", "validity_boundary"]),
+                "preconditions": _first_present(f, ["preconditions", "conditions", "scope"]),
+                "validity_boundary": _first_present(f, ["validity_boundary", "boundary"]),
                 "anchor": _format_evidence_ref(_first_present(f, ["anchors", "evidence", "anchor", "sources"])),
                 "verbatim_quote": _extract_quote(f),
                 "verification_mode": f.get("verification_mode") or f.get("epistemic_status") or "source_grounded",
@@ -537,6 +918,7 @@ def main() -> int:
     parser.add_argument("--plan", default="/app/work/case_plan.json", help="Optional path to case_plan.json (contract-aware labels)")
     parser.add_argument("--report", default=None, help="Explicit path to verification_report.json (omitted during draft render to prevent reading stale reports)")
     parser.add_argument("--md-out", default="/app/output/structured_notes.md", help="Output Markdown notes path (pass 'none' to skip)")
+    parser.add_argument("--custom-md", default=None, help="Optional path to custom Markdown sections to preserve inside rendered notes")
     parser.add_argument("--csv-out", default=None, help="Optional Paper Card CSV output path")
     parser.add_argument("--jsonl-out", default=None, help="Optional searchable Knowledge Points JSONL output path")
     args = parser.parse_args()
@@ -552,6 +934,7 @@ def main() -> int:
     doc_index = common.load_json(Path(args.index)) if args.index and Path(args.index).exists() else None
     case_plan = common.load_json(Path(args.plan)) if args.plan and Path(args.plan).exists() else None
     ver_report = common.load_json(Path(args.report)) if args.report and Path(args.report).exists() else None
+    custom_md_txt = Path(args.custom_md).read_text(encoding="utf-8", errors="replace") if (args.custom_md and Path(args.custom_md).exists()) else None
 
     _, ver_status = _validate_report_binding(ver_report, str(result.get("case_id", "")), result_sha256)
     if args.report and ver_status.startswith("stale_report_rejected"):
@@ -561,7 +944,7 @@ def main() -> int:
     if args.md_out and args.md_out.lower() != "none":
         md_path = Path(args.md_out)
         md_path.parent.mkdir(parents=True, exist_ok=True)
-        md_path.write_text(render_markdown(result, result_sha256, doc_index, ver_report, case_plan), encoding="utf-8")
+        md_path.write_text(render_markdown(result, result_sha256, doc_index, ver_report, case_plan, custom_md=custom_md_txt), encoding="utf-8")
         written.append(f"md={md_path} ({ver_status})")
 
     if args.csv_out and args.csv_out.lower() != "none":

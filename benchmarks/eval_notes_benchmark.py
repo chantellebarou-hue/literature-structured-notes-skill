@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reusable fair-comparison local benchmark scorer for literature structured notes (v3.0).
+"""Reusable fair-comparison local benchmark scorer for literature structured notes (v5.0).
 
 Evaluates candidate result.json files on the SAME document index and case plan across
 8 transparent local diagnostic metrics while enforcing ISOLATED per-candidate output directories
@@ -61,7 +61,7 @@ def score_candidate(label: str, result_path: Path, index_path: Path, plan_path: 
         ]
         if plan_path.exists():
             cmd += ["--plan", str(plan_path)]
-        subprocess.run(cmd, capture_output=True, text=True, timeout=60, check=False)
+        subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=common.subprocess_utf8_env(), timeout=60, check=False)
         if not rep_path.exists():
             return {"label": label, "output_dir": str(output_dir), "error": "verify_notes failed to produce report", "local_diagnostic_index": 0.0}
         rep = common.load_json(rep_path)

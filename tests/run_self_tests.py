@@ -39,7 +39,16 @@ TestResult = Tuple[str, str]  # ("PASS" | "FAIL" | "SKIP", detail)
 
 def _run(script: str, args: List[str], timeout: int = 90) -> subprocess.CompletedProcess[str]:
     cmd = [sys.executable, str(SCRIPTS_DIR / script)] + args
-    return subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, check=False)
+    return subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=common.subprocess_utf8_env(),
+        timeout=timeout,
+        check=False,
+    )
 
 
 def _has_pymupdf() -> bool:
@@ -457,7 +466,11 @@ def test_14_page_range_quotes_nested_contract_and_noise_folding(tmp: Path) -> Te
         mode_tag = "single-page fallback (Markdown; cross-page PDF branch NOT exercised)"
     did = "two_page"
 
-    _run("prepare_case.py", ["--input-dir", str(inp), "--work-dir", str(work), "--ocr", "never"])
+    # Test reusable parser_config.default.json via --config on prepare_case.py
+    cfg_path = SKILL_ROOT / "templates" / "parser_config.default.json"
+    if not cfg_path.exists():
+        return "FAIL", "Missing reusable templates/parser_config.default.json"
+    _run("prepare_case.py", ["--input-dir", str(inp), "--work-dir", str(work), "--config", str(cfg_path), "--ocr", "never"])
     bad = {
         "case_id": "nested-001", "status": "completed",
         "findings": [{"claim": "Yield is 91.5% across 60 trials.", "anchors": [{"doc_id": did, "pages": "1-2" if has_pdf else "1", "verbatim_quote": "Page two reports 91.5% yield across 60 trials."}]}],
@@ -506,7 +519,7 @@ def test_15_isolated_benchmark_and_all_3_public_cases(tmp: Path) -> TestResult:
     proc = subprocess.run(
         [sys.executable, str(eval_script), "--index", str(work1 / "doc_index.json"), "--plan", str(work1 / "case_plan.json"),
          "--candidate", f"example={out_ex / 'result.json'}", "--candidate", f"deliberately_invalid={out_inv / 'result.json'}", "--json"],
-        capture_output=True, text=True, timeout=60, check=False,
+        capture_output=True, text=True, encoding="utf-8", errors="replace", env=common.subprocess_utf8_env(), timeout=60, check=False,
     )
     if proc.returncode != 0:
         return "FAIL", f"eval_notes_benchmark.py failed: {proc.stderr}"
@@ -521,7 +534,7 @@ def test_15_isolated_benchmark_and_all_3_public_cases(tmp: Path) -> TestResult:
     proc_dup = subprocess.run(
         [sys.executable, str(eval_script), "--index", str(work1 / "doc_index.json"), "--plan", str(work1 / "case_plan.json"),
          "--candidate", f"a={out_ex / 'result.json'}", "--candidate", f"b={out_ex / 'result.json'}"],
-        capture_output=True, text=True, timeout=30, check=False,
+        capture_output=True, text=True, encoding="utf-8", errors="replace", env=common.subprocess_utf8_env(), timeout=30, check=False,
     )
     if proc_dup.returncode == 0:
         return "FAIL", "eval_notes_benchmark.py must reject candidates sharing an output_dir"
@@ -583,7 +596,11 @@ def test_16_r3_semantic_f1_counterexamples(tmp: Path) -> TestResult:
     ex_dir = SKILL_ROOT / "examples"
     shutil.copy2(ex_dir / "minimal_case_input.json", inp / "case.json")
     shutil.copy2(ex_dir / "minimal_paper_excerpt.md", inp / "minimal_paper_excerpt.md")
-    _run("prepare_case.py", ["--input-dir", str(inp), "--work-dir", str(work), "--ocr", "never"])
+    # Test reusable parser_config.default.json via --config on prepare_case.py
+    cfg_path = SKILL_ROOT / "templates" / "parser_config.default.json"
+    if not cfg_path.exists():
+        return "FAIL", "Missing reusable templates/parser_config.default.json"
+    _run("prepare_case.py", ["--input-dir", str(inp), "--work-dir", str(work), "--config", str(cfg_path), "--ocr", "never"])
     base = common.load_json(ex_dir / "minimal_result_example.json")
 
     def _eval_var(res_obj: Dict[str, Any], tag: str) -> Tuple[int, Dict[str, Any]]:
@@ -605,6 +622,80 @@ def test_16_r3_semantic_f1_counterexamples(tmp: Path) -> TestResult:
     rc_q, _ = _eval_var(qual, "qual_ok")
     if rc_q != 0:
         return "FAIL", "Qualitative finding with explicit not_reported should pass"
+
+    # 1b. Subscripts like S_min/C_min, thousand-suffix 100K/300K, tuple commas (6,4288), and covariate/causal clauses MUST NOT false-positive!
+    if "min" in common.extract_unit_tokens("Optimal allocation follows S_min ∝ (C_min)^0.03 and min(a, b) = 0.73."):
+        return "FAIL", "False unit 'min' extracted from math subscript S_min/C_min!"
+    if "min" not in common.extract_unit_tokens("Samples were annealed for 15 min at 350 K."):
+        return "FAIL", "Genuine measurement unit '15 min' was not extracted!"
+    if "K" in common.extract_unit_tokens("Trained for 100K steps (base) and 300K steps (big)."):
+        return "FAIL", "False Kelvin unit 'K' extracted from '100K'/'300K' step suffix!"
+    if "K" not in common.extract_unit_tokens("Measured at 298 K under dry nitrogen."):
+        return "FAIL", "Genuine Kelvin unit '298 K' was not extracted!"
+    if not common.unit_matches_source("FLOPs", "Compute budget measured in PF-days (10^20 FLOP)."):
+        return "FAIL", "FLOPs should match singular FLOP / PF-days in cited source!"
+    tup_nums = [t["raw"] for t in common.extract_numeric_tokens("Architecture (6,4288) vs (48,1600) differs by <3%.")]
+    if "6,428" in tup_nums or "48,160" in tup_nums or "4288" not in tup_nums or "1600" not in tup_nums:
+        return "FAIL", f"Tuple comma misparsed as thousand separator: {tup_nums}"
+    causal_ok = copy.deepcopy(base)
+    causal_ok["key_findings"].append({
+        "id": "F98",
+        "finding": "SC-15 在 S_min=0.03 条件下热导率随纤维素比例增大而快速下降至 14.2 mW/(m·K)，比例每增加一档热导率约降低 24.5%。",
+        "quantitative_evidence": "k_eff = 14.2 mW/(m·K) (-24.5%), C_min = 0.03, 100K 步",
+        "preconditions": ["dry nitrogen (RH < 5%) at 298 K"],
+        "epistemic_status": "reported",
+        "anchors": [base["key_findings"][0]["anchors"][0]],
+    })
+    rc_causal, rep_causal = _eval_var(causal_ok, "causal_subscript_ok")
+    if rc_causal != 0:
+        return "FAIL", f"Subscript S_min/C_min, 100K, or covariate '随...增大而快速下降' falsely rejected: {_all_report_errors(rep_causal)}"
+
+    # 1c. v4.2 deadlock-safe strict custom schema (forbids preconditions key on key_findings[]) + custom_sections.md + custom md filename!
+    inp_sc = tmp / "inp16_sc"; w_sc = tmp / "w16_sc"; o_sc = tmp / "o16_sc"
+    inp_sc.mkdir(); o_sc.mkdir()
+    (inp_sc / "case.json").write_text(json.dumps({
+        "case_id": "strict-no-precond-01",
+        "output_contract": {
+            "required_files": ["result.json", "custom_notes.md"],
+            "result_schema": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["case_id", "status", "key_findings", "sources"],
+                "properties": {
+                    "case_id": {"type": "string"},
+                    "status": {"type": "string"},
+                    "key_findings": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": ["id", "finding", "anchors"],
+                            "properties": {"id": {"type": "string"}, "finding": {"type": "string"}, "anchors": {"type": "array"}},
+                        },
+                    },
+                    "sources": {"type": "array"},
+                },
+            },
+        },
+    }), encoding="utf-8")
+    shutil.copy2(ex_dir / "minimal_paper_excerpt.md", inp_sc / "minimal_paper_excerpt.md")
+    _run("prepare_case.py", ["--input-dir", str(inp_sc), "--work-dir", str(w_sc), "--ocr", "never"])
+    (w_sc / "custom_sections.md").write_text("### Lab Reading Questions\n- How does RH > 30% degrade SC-15?", encoding="utf-8")
+    res_sc = {
+        "case_id": "strict-no-precond-01", "status": "completed",
+        "key_findings": [{
+            "id": "F1",
+            "finding": "Under dry nitrogen (RH < 5%) at 298 K, SC-15 lowers thermal conductivity to 14.2 mW/(m·K) (-24.5%).",
+            "anchors": [base["key_findings"][0]["anchors"][0]],
+        }],
+        "sources": [{"doc_id": "minimal_paper_excerpt", "pdf_page": 1}],
+    }
+    common.save_json(o_sc / "result.json", res_sc)
+    p_sc = _run("finalize_notes.py", ["--work-dir", str(w_sc), "--output-dir", str(o_sc)])
+    if p_sc.returncode != 0 or not (o_sc / "custom_notes.md").exists():
+        return "FAIL", f"v4.2 strict schema without preconditions deadlocked or missed custom_notes.md: {p_sc.stdout}\n{p_sc.stderr}"
+    if "Lab Reading Questions" not in (o_sc / "custom_notes.md").read_text(encoding="utf-8"):
+        return "FAIL", "v4.2 custom_sections.md was not preserved inside custom_notes.md"
 
     # 2. All 4 F1 corruptions + same-page wrong para_idx MUST FAIL
     muts = {}
@@ -657,16 +748,24 @@ def test_17_r4_cryptographic_report_binding(tmp: Path) -> TestResult:
     ex_dir = SKILL_ROOT / "examples"
     shutil.copy2(ex_dir / "minimal_case_input.json", inp / "case.json")
     shutil.copy2(ex_dir / "minimal_paper_excerpt.md", inp / "minimal_paper_excerpt.md")
-    _run("prepare_case.py", ["--input-dir", str(inp), "--work-dir", str(work), "--ocr", "never"])
+    # Test reusable parser_config.default.json via --config on prepare_case.py
+    cfg_path = SKILL_ROOT / "templates" / "parser_config.default.json"
+    if not cfg_path.exists():
+        return "FAIL", "Missing reusable templates/parser_config.default.json"
+    _run("prepare_case.py", ["--input-dir", str(inp), "--work-dir", str(work), "--config", str(cfg_path), "--ocr", "never"])
     base = common.load_json(ex_dir / "minimal_result_example.json")
 
     common.save_json(od1 / "result.json", base)
-    _run("render_notes.py", ["--result", str(od1 / "result.json"), "--index", str(work / "doc_index.json"), "--plan", str(work / "case_plan.json"), "--md-out", str(od1 / "structured_notes.md")])
-    _run("verify_notes.py", ["--result", str(od1 / "result.json"), "--index", str(work / "doc_index.json"), "--plan", str(work / "case_plan.json"), "--output-dir", str(od1), "--report", str(work / "rep1.json"), "--strict"])
-    _run("render_notes.py", ["--result", str(od1 / "result.json"), "--index", str(work / "doc_index.json"), "--plan", str(work / "case_plan.json"), "--report", str(work / "rep1.json"), "--md-out", str(od1 / "structured_notes.md")])
-    v_ok = _run("verify_notes.py", ["--result", str(od1 / "result.json"), "--index", str(work / "doc_index.json"), "--plan", str(work / "case_plan.json"), "--output-dir", str(od1), "--report", str(work / "rep1.json"), "--strict", "--verify-rendered"])
-    if v_ok.returncode != 0:
-        return "FAIL", f"Fresh bound render failed --verify-rendered: {v_ok.stdout}"
+    # 1. Verify bundled example via one-command finalize_notes.py closure in empty output dir (testing default --result resolution!)
+    p_fin = _run("finalize_notes.py", ["--work-dir", str(work), "--output-dir", str(od1)])
+    if p_fin.returncode != 0:
+        return "FAIL", f"finalize_notes.py 1-call closure failed: {p_fin.stdout}\n{p_fin.stderr}"
+    md1_txt = (od1 / "structured_notes.md").read_text(encoding="utf-8")
+    if "独立复核命令" not in md1_txt and "Independent Re-Verification CLI" not in md1_txt:
+        return "FAIL", "v4.1 rendered Markdown missing independent re-verification CLI block"
+    if "dry nitrogen" not in md1_txt:
+        return "FAIL", "v4.1 rendered Markdown missing untruncated precondition/verbatim quote content"
+    shutil.copy2(work / "verification_report.json", work / "rep1.json")
 
     # Mutate result.json -> old rep1 MUST be rejected by render_notes.py, and stale MD (same case_id) MUST fail --verify-rendered
     mut = copy.deepcopy(base)
@@ -705,7 +804,11 @@ def test_18_r6_full_contract_and_multidoc_coverage(tmp: Path) -> TestResult:
     }), encoding="utf-8")
     (inp / "doc1.md").write_text("# Doc1\n\n## 1. Intro\nIntro 1.\n", encoding="utf-8")
     (inp / "doc2.md").write_text("# Doc2\n\n## 1. Setup\nSetup 2.\n\n## 2. Results\nResults 2.\n", encoding="utf-8")
-    _run("prepare_case.py", ["--input-dir", str(inp), "--work-dir", str(work), "--ocr", "never"])
+    # Test reusable parser_config.default.json via --config on prepare_case.py
+    cfg_path = SKILL_ROOT / "templates" / "parser_config.default.json"
+    if not cfg_path.exists():
+        return "FAIL", "Missing reusable templates/parser_config.default.json"
+    _run("prepare_case.py", ["--input-dir", str(inp), "--work-dir", str(work), "--config", str(cfg_path), "--ocr", "never"])
 
     # 1. Error ONLY at 51st array element + strict null rejection + nullable_str pass
     res_bad = {
@@ -724,7 +827,26 @@ def test_18_r6_full_contract_and_multidoc_coverage(tmp: Path) -> TestResult:
     if not any("items[50].id" in e for e in errs) or not any("strict_str" in e for e in errs) or any("nullable_str" in e for e in errs):
         return "FAIL", f"R6 51st-item/null contract check wrong: errs={errs}"
 
-    # 2. Empty 6-dim keys = 0/6 AND multi-doc missing doc2 sections lowers coverage
+    # 2. Empty 6-dim keys = 0/6 AND multi-doc missing doc2 sections lowers coverage + multi-paper paper_cards[] 6-dim check & no duplicate H2
+    res_mp = {
+        "case_id": "r6-001", "status": "completed", "sources": [{"doc_id": "doc1", "pdf_page": 1}],
+        "uncertainty": [], "change_records": [],
+        "paper_cards": [
+            {"title": "Doc1", "research_question": "Study Q1 in detail", "data_and_materials": "Dataset D1 (n=100)", "method_and_conditions": "Method M1 at 300 K", "key_findings_summary": "Finding F1 = 91%", "conclusions": "Conclusion C1 holds", "limitations_and_boundaries": "Limited to 300 K"},
+            {"title": "Doc2", "research_question": "Study Q2 in detail", "data_and_materials": "Dataset D2 (n=200)", "method_and_conditions": "Method M2 at 350 K", "key_findings_summary": "Finding F2 = 95%", "conclusions": "Conclusion C2 holds", "limitations_and_boundaries": "Limited to 350 K"},
+        ],
+        "comparison": {"key_tradeoff": "Method M2 gains +4% over M1 at higher temperature."},
+        "sections": [{"doc_id": "doc1", "sec_id": "S1", "heading": "1. Intro"}],
+    }
+    common.save_json(out / "res_mp.json", res_mp)
+    _run("render_notes.py", ["--result", str(out / "res_mp.json"), "--index", str(work / "doc_index.json"), "--md-out", str(out / "mp_notes.md")])
+    mp_md = (out / "mp_notes.md").read_text(encoding="utf-8")
+    if mp_md.count("## 2.") != 1 or "Method M2 gains +4% over M1" not in mp_md:
+        return "FAIL", "Multi-paper render_notes.py has duplicate '## 2.' or dropped 'comparison' field!"
+    _run("verify_notes.py", ["--result", str(out / "res_mp.json"), "--index", str(work / "doc_index.json"), "--output-dir", str(out), "--report", str(work / "rep_mp.json")])
+    if common.load_json(work / "rep_mp.json")["summary_metrics"]["core_dimensions_covered"] != "6/6":
+        return "FAIL", "Multi-paper paper_cards[] should score 6/6 core dimensions!"
+
     res_empty = {
         "case_id": "r6-001", "status": "partial", "sources": [{"doc_id": "doc1", "pdf_page": 1}],
         "uncertainty": [], "change_records": [],
@@ -747,7 +869,11 @@ def test_19_r7_office_preview_validation(tmp: Path) -> TestResult:
     inp.mkdir(); out.mkdir()
     (inp / "case.json").write_text(json.dumps({"case_id": "r7-pv"}), encoding="utf-8")
     (inp / "p.md").write_text("# Paper\n\n## 1. Results\nResult is 12.5%.\n", encoding="utf-8")
-    _run("prepare_case.py", ["--input-dir", str(inp), "--work-dir", str(work), "--ocr", "never"])
+    # Test reusable parser_config.default.json via --config on prepare_case.py
+    cfg_path = SKILL_ROOT / "templates" / "parser_config.default.json"
+    if not cfg_path.exists():
+        return "FAIL", "Missing reusable templates/parser_config.default.json"
+    _run("prepare_case.py", ["--input-dir", str(inp), "--work-dir", str(work), "--config", str(cfg_path), "--ocr", "never"])
     res = {"case_id": "r7-pv", "status": "completed", "sources": [{"doc_id": "p", "pdf_page": 1, "para_idx": 3, "verbatim_quote": "Result is 12.5%."}], "uncertainty": [], "change_records": []}
     common.save_json(out / "result.json", res)
     (out / "deck.pptx").write_bytes(b"PK\x03\x04dummy")
@@ -771,7 +897,15 @@ def test_19_r7_office_preview_validation(tmp: Path) -> TestResult:
     p_ok = _run("verify_notes.py", ["--result", str(out / "result.json"), "--index", str(work / "doc_index.json"), "--plan", str(work / "case_plan.json"), "--output-dir", str(out), "--report", str(work / "rep_ok.json"), "--strict"])
     if p_ok.returncode != 0:
         return "FAIL", f"Valid PNG preview rejected: {p_ok.stdout}"
-    return "PASS", "Empty/corrupted Office preview rejected; valid real PNG preview accepted"
+
+    # Verify optional export_office.py .docx/.xlsx generation when libraries exist
+    tools_19 = common.probe_runtime_tools()
+    if tools_19["python_modules"].get("docx") and tools_19["python_modules"].get("openpyxl"):
+        eo_dir = tmp / "eo19"; eo_dir.mkdir()
+        p_eo = _run("export_office.py", ["--result", str(out / "result.json"), "--docx-out", str(eo_dir / "notes.docx"), "--xlsx-out", str(eo_dir / "notes.xlsx")])
+        if p_eo.returncode != 0 or not (eo_dir / "notes.docx").exists() or not (eo_dir / "notes.xlsx").exists():
+            return "FAIL", f"export_office.py failed: {p_eo.stdout}\n{p_eo.stderr}"
+    return "PASS", "Empty/corrupted Office preview rejected; valid real PNG preview + export_office.py verified"
 
 
 def test_20_r8_long_section_split_and_budget_guard(tmp: Path) -> TestResult:
@@ -788,7 +922,7 @@ def test_20_r8_long_section_split_and_budget_guard(tmp: Path) -> TestResult:
     if p.returncode != 0:
         return "FAIL", f"prepare_case failed on 60k section: {p.stderr}"
     parts = sorted(work.glob("reading_packet_part*.md"))
-    if len(parts) < 3 or any(len(pp.read_text(encoding="utf-8")) > 28500 for pp in parts):
+    if len(parts) < 4 or any(len(pp.read_text(encoding="utf-8")) > 19000 for pp in parts):
         return "FAIL", f"Parts count/size out of budget: {[len(pp.read_text(encoding='utf-8')) for pp in parts]}"
     comb = "\n".join(pp.read_text(encoding="utf-8") for pp in parts)
     if any(comb.count(f"P_MARK_{i:02d}:") != 1 for i in range(40)) or any(comb.count(f"G_SEG_{j:02d}_") != 1 for j in range(28)):
@@ -822,6 +956,522 @@ def test_20_r8_long_section_split_and_budget_guard(tmp: Path) -> TestResult:
     return "PASS", f"60k section lossless split ({len(parts)} parts) PASS (OCR time-budget branch skipped: pymupdf/tesseract missing)"
 
 
+def test_21_a4_semantic_identity_6_mutations(tmp: Path) -> TestResult:
+    """A4: Verify 6 semantic mutation rejections + explicit unanchored-finding rejection (never silent skip!)."""
+    inp = tmp / "inp21"; work = tmp / "w21"; inp.mkdir()
+    (inp / "case.json").write_text(json.dumps({"case_id": "a4-sem-01"}), encoding="utf-8")
+    (inp / "paper.md").write_text(
+        "# Aerogel Study\n\n"
+        "## 1. Results\n"
+        "Under dry nitrogen (RH < 5%) at 298 K, SC-15 reduces effective thermal conductivity by 24.5% relative to pure silica controls.\n\n"
+        "| Sample | Thermal Conductivity mW/(m·K) | Compressive Modulus (MPa) |\n"
+        "|---|---|---|\n"
+        "| SC-0 (control) | 18.8 | 0.38 |\n"
+        "| SC-10 | 16.5 | 0.72 |\n"
+        "| SC-15 | 14.2 | 1.18 |\n\n"
+        "## 2. Null Effect Check\n"
+        "Adding 2 wt% clay showed no significant improvement in thermal conductivity over SC-0 controls (p = 0.61).\n",
+        encoding="utf-8",
+    )
+    _run("prepare_case.py", ["--input-dir", str(inp), "--work-dir", str(work), "--ocr", "never"])
+    idx = common.load_json(work / "doc_index.json")["documents"][0]
+    p_res = next(p for p in idx["paragraphs"] if "reduces effective thermal conductivity" in p["text"])
+    p_tbl = next(p for p in idx["paragraphs"] if "| SC-15 |" in p["text"])
+    p_null = next(p for p in idx["paragraphs"] if "no significant improvement" in p["text"])
+
+    def _run_case(tag: str, finding_obj: Dict[str, Any]) -> Tuple[int, Dict[str, Any]]:
+        od = tmp / f"o21_{tag}"; od.mkdir()
+        res = {
+            "case_id": "a4-sem-01", "status": "completed",
+            "key_findings": [finding_obj],
+            "sources": [{"doc_id": "paper", "pdf_page": 1}], "uncertainty": [], "change_records": [],
+        }
+        common.save_json(od / "result.json", res)
+        rep_p = work / f"rep_{tag}.json"
+        p = _run("verify_notes.py", ["--result", str(od / "result.json"), "--index", str(work / "doc_index.json"), "--plan", str(work / "case_plan.json"), "--output-dir", str(od), "--report", str(rep_p), "--strict"])
+        return p.returncode, common.load_json(rep_p)
+
+    # Valid control finding MUST PASS
+    valid_f = {
+        "id": "F1", "finding": "SC-15 achieves thermal conductivity 14.2 mW/(m·K) under dry nitrogen (RH < 5%) at 298 K.",
+        "quantitative_evidence": "14.2 mW/(m·K), compressive modulus 1.18 MPa",
+        "preconditions": ["dry nitrogen (RH < 5%) at 298 K"],
+        "anchors": [{"doc_id": "paper", "pdf_page": 1, "para_idx": p_tbl["para_idx"], "verbatim_quote": "| SC-15 | 14.2 | 1.18 |"}],
+    }
+    rc_ok, rep_ok = _run_case("valid", valid_f)
+    if rc_ok != 0 or not rep_ok.get("passed"):
+        return "FAIL", f"Valid A4 control finding failed: {_all_report_errors(rep_ok)}"
+
+    mutations = {
+        "1_subject_swap": {
+            "id": "F1", "finding": "pure silica controls 比 SC-15 显著降低有效热导率。",
+            "quantitative_evidence": "14.2 mW/(m·K)", "preconditions": ["dry nitrogen (RH < 5%) at 298 K"],
+            "anchors": [{"doc_id": "paper", "pdf_page": 1, "para_idx": p_res["para_idx"], "verbatim_quote": "SC-15 reduces effective thermal conductivity by 24.5% relative to pure silica controls."}],
+        },
+        "2_metric_swap": {
+            "id": "F1", "finding": "SC-15 achieves higher BLEU accuracy of 24.5% under dry nitrogen.",
+            "quantitative_evidence": "24.5%", "preconditions": ["dry nitrogen (RH < 5%) at 298 K"],
+            "anchors": [{"doc_id": "paper", "pdf_page": 1, "para_idx": p_res["para_idx"], "verbatim_quote": "SC-15 reduces effective thermal conductivity by 24.5% relative to pure silica controls."}],
+        },
+        "3_negation_flip": {
+            "id": "F1", "finding": "Adding 2 wt% clay significantly improves thermal conductivity over SC-0 controls.",
+            "quantitative_evidence": "p = 0.61", "preconditions": ["2 wt% clay"],
+            "anchors": [{"doc_id": "paper", "pdf_page": 1, "para_idx": p_null["para_idx"], "verbatim_quote": "Adding 2 wt% clay showed no significant improvement in thermal conductivity over SC-0 controls (p = 0.61)."}],
+        },
+        "4_table_row_swap": {
+            "id": "F1", "finding": "SC-15 exhibits thermal conductivity of 16.5 mW/(m·K).",
+            "quantitative_evidence": "16.5 mW/(m·K)", "preconditions": ["dry nitrogen (RH < 5%) at 298 K"],
+            "anchors": [{"doc_id": "paper", "pdf_page": 1, "para_idx": p_tbl["para_idx"], "verbatim_quote": "| SC-15 | 14.2 | 1.18 |"}],
+        },
+        "5_same_page_wrong_cell": {
+            "id": "F1", "finding": "SC-15 compressive modulus is 0.38 MPa.",
+            "quantitative_evidence": "0.38 MPa", "preconditions": ["dry nitrogen (RH < 5%) at 298 K"],
+            "anchors": [{"doc_id": "paper", "pdf_page": 1, "para_idx": p_tbl["para_idx"], "verbatim_quote": "| SC-15 | 14.2 | 1.18 |"}],
+        },
+        "6_paragraph_shift": {
+            "id": "F1", "finding": "SC-15 reduces effective thermal conductivity by 24.5%.",
+            "quantitative_evidence": "24.5%", "preconditions": ["dry nitrogen (RH < 5%) at 298 K"],
+            "anchors": [{"doc_id": "paper", "pdf_page": 1, "para_idx": p_null["para_idx"], "verbatim_quote": "SC-15 reduces effective thermal conductivity by 24.5% relative to pure silica controls."}],
+        },
+        "7_unanchored_missing_src_blob": {
+            "id": "F1", "finding": "SC-15 reduces thermal conductivity by 24.5%.",
+            "quantitative_evidence": "24.5%", "preconditions": ["dry nitrogen"], "anchors": [],
+        },
+    }
+    for mtag, mobj in mutations.items():
+        rc_m, rep_m = _run_case(mtag, mobj)
+        if rc_m == 0 or rep_m.get("passed"):
+            return "FAIL", f"A4 mutation '{mtag}' erroneously passed!"
+    return "PASS", "All 6 A4 semantic identity mutations + unanchored finding explicitly rejected while valid control passed"
+
+
+def test_22_a5_a6_warning_gate_and_companion_mutations(tmp: Path) -> TestResult:
+    """A5 + A6: Verify high-warning release gate & 4 CSV/JSONL companion mutations + companion SHA-256."""
+    inp = tmp / "inp22"; work = tmp / "w22"; od = tmp / "o22"
+    inp.mkdir(); od.mkdir()
+    ex_dir = SKILL_ROOT / "examples"
+    shutil.copy2(ex_dir / "minimal_case_input.json", inp / "case.json")
+    shutil.copy2(ex_dir / "minimal_paper_excerpt.md", inp / "minimal_paper_excerpt.md")
+    _run("prepare_case.py", ["--input-dir", str(inp), "--work-dir", str(work), "--ocr", "never"])
+    base = common.load_json(ex_dir / "minimal_result_example.json")
+    common.save_json(od / "result.json", base)
+
+    p_ok = _run("finalize_notes.py", ["--work-dir", str(work), "--output-dir", str(od)])
+    if p_ok.returncode != 0:
+        return "FAIL", f"Baseline finalize_notes failed: {p_ok.stdout}"
+    rep_ok = common.load_json(work / "verification_report.json")
+    c_shas = rep_ok.get("rendered_companions_audit", {}).get("companion_sha256", {})
+    if not all(k in c_shas for k in ("structured_notes.md", "paper_card.csv", "knowledge_points.jsonl")):
+        return "FAIL", f"Missing companion_sha256 entries: {c_shas}"
+    if rep_ok.get("warning_counts_by_severity", {}).get("high", 0) != 0:
+        return "FAIL", f"Valid baseline should have 0 high warnings: {rep_ok.get('warning_counts_by_severity')}"
+
+    # A5: High-severity warning (major section omission < 0.80 coverage) MUST block finalize_notes by default, pass with --allow-warnings
+    od_hw = tmp / "o22_hw"; od_hw.mkdir()
+    hw_res = copy.deepcopy(base)
+    hw_res["sections"] = hw_res["sections"][:1]  # drops most core sections -> high warning!
+    common.save_json(od_hw / "result.json", hw_res)
+    p_hw_block = _run("finalize_notes.py", ["--work-dir", str(work), "--output-dir", str(od_hw)])
+    if p_hw_block.returncode == 0:
+        return "FAIL", "A5 high-severity warning (major section omission) should have blocked default finalize_notes!"
+    p_hw_allow = _run("finalize_notes.py", ["--work-dir", str(work), "--output-dir", str(od_hw), "--allow-warnings"])
+    if p_hw_allow.returncode != 0:
+        return "FAIL", f"A5 --allow-warnings debug override failed: {p_hw_allow.stdout}"
+
+    # A6 Mutation 1: Deleted required CSV column
+    od_m1 = tmp / "o22_m1"; shutil.copytree(od, od_m1)
+    csv_lines = (od_m1 / "paper_card.csv").read_text(encoding="utf-8").splitlines()
+    # Drop last column from header & rows
+    (od_m1 / "paper_card.csv").write_text("\n".join(",".join(ln.split(",")[:-1]) for ln in csv_lines) + "\n", encoding="utf-8")
+    p_m1 = _run("verify_notes.py", ["--result", str(od_m1 / "result.json"), "--index", str(work / "doc_index.json"), "--plan", str(work / "case_plan.json"), "--output-dir", str(od_m1), "--report", str(work / "rep_m1.json"), "--strict", "--verify-rendered"])
+    if p_m1.returncode == 0:
+        return "FAIL", "A6 deleted CSV column was NOT rejected!"
+
+    # A6 Mutation 2: Wrong case_id in paper_card.csv
+    od_m2 = tmp / "o22_m2"; shutil.copytree(od, od_m2)
+    (od_m2 / "paper_card.csv").write_text((od_m2 / "paper_card.csv").read_text(encoding="utf-8").replace("example-synthetic-thermo-001", "WRONG-CASE-ID"), encoding="utf-8")
+    p_m2 = _run("verify_notes.py", ["--result", str(od_m2 / "result.json"), "--index", str(work / "doc_index.json"), "--plan", str(work / "case_plan.json"), "--output-dir", str(od_m2), "--report", str(work / "rep_m2.json"), "--strict", "--verify-rendered"])
+    if p_m2.returncode == 0:
+        return "FAIL", "A6 wrong case_id in CSV was NOT rejected!"
+
+    # A6 Mutation 3: Orphan JSONL record whose ID does not exist in result.json
+    od_m3 = tmp / "o22_m3"; shutil.copytree(od, od_m3)
+    orphan_line = json.dumps({"record_type": "finding", "case_id": "example-synthetic-thermo-001", "id": "F_ORPHAN_999", "canonical_name": "Ghost", "statement": "Fabricated orphan", "anchor": "p.1", "verification_mode": "machine_verified"})
+    with (od_m3 / "knowledge_points.jsonl").open("a", encoding="utf-8") as fp:
+        fp.write(orphan_line + "\n")
+    p_m3 = _run("verify_notes.py", ["--result", str(od_m3 / "result.json"), "--index", str(work / "doc_index.json"), "--plan", str(work / "case_plan.json"), "--output-dir", str(od_m3), "--report", str(work / "rep_m3.json"), "--strict", "--verify-rendered"])
+    if p_m3.returncode == 0:
+        return "FAIL", "A6 orphan JSONL record was NOT rejected!"
+
+    # A6 Mutation 4: Multi-paper result.json with only 1 CSV row (missing second paper!)
+    od_m4 = tmp / "o22_m4"; shutil.copytree(od, od_m4)
+    mp_res = copy.deepcopy(base)
+    mp_res["paper_cards"] = [copy.deepcopy(base["paper_card"]), copy.deepcopy(base["paper_card"])]
+    common.save_json(od_m4 / "result.json", mp_res)
+    p_m4 = _run("verify_notes.py", ["--result", str(od_m4 / "result.json"), "--index", str(work / "doc_index.json"), "--plan", str(work / "case_plan.json"), "--output-dir", str(od_m4), "--report", str(work / "rep_m4.json"), "--strict", "--verify-rendered"])
+    if p_m4.returncode == 0:
+        return "FAIL", "A6 multi-paper missing CSV row was NOT rejected!"
+
+    return "PASS", "A5 high-warning gate + all 4 A6 companion CSV/JSONL mutations rejected; companion_sha256 verified"
+
+
+def test_23_v44_table_comparison_units_and_numeric_fixes(tmp: Path) -> TestResult:
+    """v4.4: Verify citation-bracket comparative rows, same-page multi-table subjects, time-unit aliases, numeric extraction fixes & nested input discovery."""
+    # 1. Numeric extraction & grounding fixes (common.py)
+    toks_wmt = [t["raw"] for t in common.extract_numeric_tokens("WMT 2014 newstest2014 newstest2013 4.5M 2023-2024 CI 0.864-0.951 ResNet-152")]
+    if "014" in toks_wmt or "013" in toks_wmt or "-2024" in toks_wmt or "-0.951" in toks_wmt or "-152" in toks_wmt:
+        return "FAIL", f"Numeric extraction leaked spurious tokens: {toks_wmt}"
+    if "4.5M" not in toks_wmt or "2024" not in toks_wmt or "0.951" not in toks_wmt:
+        return "FAIL", f"Expected 4.5M, 2024, 0.951 in extracted tokens, got: {toks_wmt}"
+
+    # PDF-flattened scientific notation + power-law negative exponent + scale suffix
+    sci_tok = common.extract_numeric_tokens("3.1×10^8")[0]
+    if not common.number_matches_source(sci_tok, "Cmin_c = 3.1 × 108 PF-days"):
+        return "FAIL", "3.1×10^8 failed to match PDF-flattened '3.1 × 108'"
+    sci_dot = common.extract_numeric_tokens("1.3e9")[0]
+    if not common.number_matches_source(sci_dot, "Ne = 1.3 · 109 params"):
+        return "FAIL", "1.3e9 failed to match PDF-flattened '1.3 · 109'"
+    neg_pl = common.extract_numeric_tokens("L(D) scales as D^-0.095")[0]
+    if not common.number_matches_source(neg_pl, "L(D) = (Dc/D)^αD, αD = 0.095"):
+        return "FAIL", "Power-law exponent -0.095 failed to match αD = 0.095"
+    scale_m = common.extract_numeric_tokens("4.5M")[0]
+    if not common.number_matches_source(scale_m, "about 4.5 million sentence pairs"):
+        return "FAIL", "4.5M failed to match '4.5 million'"
+
+    # 2. Same-dimension time unit equivalence vs strict magnitude isolation
+    if not common.unit_matches_source("h", "trained for 12 hours on 8 P100 GPUs"):
+        return "FAIL", "Unit 'h' should match 'hours'"
+    if not common.unit_matches_source("min", "aged for 30 minutes at 298 K"):
+        return "FAIL", "Unit 'min' should match 'minutes'"
+    if common.unit_matches_source("mW", "power consumption was 12 W") or common.unit_matches_source("ms", "latency 5 seconds"):
+        return "FAIL", "Magnitude mismatch (mW vs W or ms vs seconds) erroneously matched!"
+
+    # 3. Comparative citation-bracketed rows + same-page multi-table subject union + nested /input/papers/ discovery
+    inp = tmp / "inp23"; work = tmp / "w23"; (inp / "papers").mkdir(parents=True); (inp / ".hidden").mkdir()
+    (inp / "case.json").write_text(json.dumps({"case_id": "v44-table-unit-01"}), encoding="utf-8")
+    (inp / ".hidden" / "ignore.md").write_text("# Hidden Ignored File\n", encoding="utf-8")
+    (inp / "papers" / "multi_tbl.md").write_text(
+        "# Multi-Table Benchmark\n\n"
+        "## 1. Results\n"
+        "We trained the base model for 12 hours on 8 GPUs.\n\n"
+        "| Model | EN-DE BLEU | FLOPs |\n"
+        "|---|---|---|\n"
+        "| ConvS2S Ensemble [9] | 26.36 | 1.2×10^21 |\n"
+        "| Transformer (base model) | 27.3 | 3.3×10^18 |\n"
+        "| Transformer (big) | 28.4 | 2.3×10^19 |\n\n"
+        "| Method | Top-1 err (%) | Top-5 err (%) |\n"
+        "|---|---|---|\n"
+        "| ResNet-50 | 22.85 | 6.71 |\n"
+        "| ResNet-152 | 21.43 | 5.71 |\n\n"
+        "| Single Model | Top-1 err (%) | Top-5 err (%) |\n"
+        "|---|---|---|\n"
+        "| PReLU-net [13] | 21.59 | 5.71 |\n"
+        "| ResNet-152 | 19.38 | 4.49 |\n",
+        encoding="utf-8",
+    )
+    p_prep = _run("prepare_case.py", ["--input-dir", str(inp), "--work-dir", str(work), "--ocr", "never"])
+    if p_prep.returncode != 0:
+        return "FAIL", f"prepare_case failed on nested /input/papers: {p_prep.stderr}"
+    idx_data = common.load_json(work / "doc_index.json")
+    doc_ids = [d["doc_id"] for d in idx_data["documents"]]
+    if "multi_tbl" not in doc_ids or "ignore" in doc_ids:
+        return "FAIL", f"Nested input discovery / hidden dir skip mismatch: {doc_ids}"
+    d0 = idx_data["documents"][0]
+    p_hr = next(p for p in d0["paragraphs"] if "12 hours" in p["text"])
+    p_t1 = next(p for p in d0["paragraphs"] if "ConvS2S Ensemble" in p["text"])
+    p_t2 = next(p for p in d0["paragraphs"] if "21.43" in p["text"])
+    p_t3 = next(p for p in d0["paragraphs"] if "19.38" in p["text"])
+
+    def _run_v(tag: str, findings: List[Dict[str, Any]]) -> Tuple[int, Dict[str, Any]]:
+        od = tmp / f"o23_{tag}"; od.mkdir()
+        common.save_json(od / "result.json", {
+            "case_id": "v44-table-unit-01", "status": "completed",
+            "key_findings": findings,
+            "sources": [{"doc_id": "multi_tbl", "pdf_page": 1}], "uncertainty": [], "change_records": [],
+        })
+        rp = work / f"rep23_{tag}.json"
+        pr = _run("verify_notes.py", ["--result", str(od / "result.json"), "--index", str(work / "doc_index.json"), "--plan", str(work / "case_plan.json"), "--output-dir", str(od), "--report", str(rp), "--strict"])
+        return pr.returncode, common.load_json(rp)
+
+    # Valid comparative + same-page multi-table + h<->hours findings MUST PASS
+    rc_ok, rep_ok = _run_v("valid", [
+        {
+            "id": "F1", "finding": "Transformer (big) achieves 28.4 BLEU, outperforming ConvS2S Ensemble (26.36 BLEU).",
+            "quantitative_evidence": "28.4 vs 26.36 BLEU; base trained 12 h on 8 GPUs",
+            "preconditions": ["WMT EN-DE", "8 GPUs"],
+            "anchors": [
+                {"doc_id": "multi_tbl", "pdf_page": 1, "para_idx": p_t1["para_idx"], "verbatim_quote": "| Transformer (big) | 28.4 | 2.3×10^19 |"},
+                {"doc_id": "multi_tbl", "pdf_page": 1, "para_idx": p_hr["para_idx"], "verbatim_quote": "We trained the base model for 12 hours on 8 GPUs."},
+            ],
+        },
+        {
+            "id": "F2", "finding": "ResNet-152 reaches 21.43% top-1 / 5.71% top-5 (10-crop) and 19.38% / 4.49% (single-model).",
+            "quantitative_evidence": "21.43% / 5.71% (10-crop); 19.38% / 4.49% (single-model)",
+            "preconditions": ["ImageNet validation"],
+            "anchors": [
+                {"doc_id": "multi_tbl", "pdf_page": 1, "para_idx": p_t2["para_idx"], "verbatim_quote": "| ResNet-152 | 21.43 | 5.71 |"},
+                {"doc_id": "multi_tbl", "pdf_page": 1, "para_idx": p_t3["para_idx"], "verbatim_quote": "| ResNet-152 | 19.38 | 4.49 |"},
+            ],
+        },
+    ])
+    if rc_ok != 0 or not rep_ok.get("passed"):
+        return "FAIL", f"Valid v4.4 comparative/multi-table/unit findings failed: {_all_report_errors(rep_ok)}"
+
+    # Genuine single-subject wrong-row swap (attributing ConvS2S's 26.36 solely to Transformer (big)) MUST STILL FAIL
+    rc_bad, rep_bad = _run_v("bad_swap", [{
+        "id": "F1", "finding": "Transformer (big) achieves 26.36 BLEU on EN-DE.",
+        "quantitative_evidence": "26.36 BLEU", "preconditions": ["WMT EN-DE"],
+        "anchors": [{"doc_id": "multi_tbl", "pdf_page": 1, "para_idx": p_t1["para_idx"], "verbatim_quote": "| Transformer (big) | 28.4 | 2.3×10^19 |"}],
+    }])
+    if rc_bad == 0 or rep_bad.get("passed"):
+        return "FAIL", "Single-subject wrong-row swap (Transformer (big) = 26.36) erroneously passed!"
+
+    return "PASS", "v4.4 comparative citation rows, multi-table union, time-unit aliases, numeric extraction & nested input discovery all PASS"
+
+
+def test_24_v50_cross_block_quote_metric_and_table_fixes(tmp: Path) -> TestResult:
+    """v5.0: Verify cross-block quote span (no ¶N->¶N contradiction), ML trade-off metrics, (A)/option-suffix tables & macro-synthesis numeric tiering."""
+    inp = tmp / "inp24"; work = tmp / "w24"; inp.mkdir()
+    (inp / "case.json").write_text(json.dumps({"case_id": "v50-sem-01"}), encoding="utf-8")
+    (inp / "paper.md").write_text(
+        "# Scaling & Residual Study\n\n"
+        "## 1. Training Efficiency\n"
+        "The optimal compute-efficient strategy trains to a loss 10% above convergence.\n\n"
+        "Using 20% additional compute reaches the exact same test loss with 45% fewer updates.\n\n"
+        "## 2. Classification & Ablations\n"
+        "Deeper residual networks achieve much higher accuracy on ImageNet validation.\n\n"
+        "| Model | Top-1 err (%) | PPL |\n"
+        "|---|---|---|\n"
+        "| base | 25.8 | 4.92 |\n"
+        "| (A) | 24.9 | 5.29 |\n"
+        "| plain-34 | 28.54 | 6.10 |\n"
+        "| ResNet-34 A | 25.03 | 5.15 |\n",
+        encoding="utf-8",
+    )
+    _run("prepare_case.py", ["--input-dir", str(inp), "--work-dir", str(work), "--ocr", "never"])
+    d0 = common.load_json(work / "doc_index.json")["documents"][0]
+    p_eff1 = next(p for p in d0["paragraphs"] if "optimal compute-efficient" in p["text"])
+    p_eff2 = next(p for p in d0["paragraphs"] if "20% additional compute" in p["text"])
+    p_acc = next(p for p in d0["paragraphs"] if "higher accuracy" in p["text"])
+    p_tbl = next(p for p in d0["paragraphs"] if "ResNet-34 A" in p["text"])
+
+    # 1. Valid v5.0: cross-block quote straddling p_eff1 -> p_eff2, error<->accuracy & loss<->compute metrics,
+    #    ablation (A) vs base (4.92), plain-34 vs ResNet-34 (omitting 'A'), and macro-synthesis paper_card number from Sec 2
+    od_ok = tmp / "o24_ok"; od_ok.mkdir()
+    res_ok = {
+        "case_id": "v50-sem-01", "status": "completed",
+        "paper_card": {
+            "title": "Scaling & Residual Study",
+            "key_findings_summary": {
+                "summary": "Compute-efficient training stops 10% above convergence while ResNet-34 cuts error to 25.03%.",
+                "epistemic_status": "reported",
+                "anchors": [{"doc_id": "paper", "pdf_page": 1, "para_idx": p_eff1["para_idx"], "verbatim_quote": "The optimal compute-efficient strategy trains to a loss 10% above convergence."}],
+            },
+        },
+        "key_findings": [
+            {
+                "id": "F1", "finding": "Compute-efficient training achieves lower loss with 20% additional compute.",
+                "quantitative_evidence": "10% above convergence; 20% additional compute cuts updates 45%",
+                "preconditions": ["ImageNet / compute-efficient regime"],
+                "anchors": [{
+                    "doc_id": "paper", "pdf_page": 1, "para_idx": p_eff1["para_idx"],
+                    "verbatim_quote": "trains to a loss 10% above convergence. Using 20% additional compute reaches",
+                }],
+            },
+            {
+                "id": "F2", "finding": "ResNet-34 achieves lower test error (25.03%) compared with plain-34 (28.54%).",
+                "quantitative_evidence": "25.03% vs 28.54% top-1 error",
+                "preconditions": ["ImageNet validation"],
+                "anchors": [
+                    {"doc_id": "paper", "pdf_page": 1, "para_idx": p_acc["para_idx"], "verbatim_quote": "Deeper residual networks achieve much higher accuracy on ImageNet validation."},
+                    {"doc_id": "paper", "pdf_page": 1, "para_idx": p_tbl["para_idx"], "verbatim_quote": "| ResNet-34 A | 25.03 | 5.15 |"},
+                ],
+            },
+            {
+                "id": "F3", "finding": "Ablation (A) degrades perplexity from base 4.92 to 5.29.",
+                "quantitative_evidence": "PPL 5.29 vs 4.92",
+                "preconditions": ["Table ablation (A)"],
+                "anchors": [{"doc_id": "paper", "pdf_page": 1, "para_idx": p_tbl["para_idx"], "verbatim_quote": "| (A) | 24.9 | 5.29 |"}],
+            },
+        ],
+        "sources": [{"doc_id": "paper", "pdf_page": 1}], "uncertainty": [], "change_records": [],
+    }
+    common.save_json(od_ok / "result.json", res_ok)
+    rp_ok = work / "rep24_ok.json"
+    p_ok = _run("verify_notes.py", ["--result", str(od_ok / "result.json"), "--index", str(work / "doc_index.json"), "--plan", str(work / "case_plan.json"), "--output-dir", str(od_ok), "--report", str(rp_ok), "--strict"])
+    rep_ok = common.load_json(rp_ok)
+    if p_ok.returncode != 0 or not rep_ok.get("passed"):
+        return "FAIL", f"Valid v5.0 control failed: {_all_report_errors(rep_ok)}"
+    # Verify paper_card's cross-section number 25.03 was classified LOW (not medium!)
+    sw_ok = rep_ok.get("structured_warnings", [])
+    if not any(w.get("severity") == "low" and w.get("code") == "synthesis_cross_section_number" and "25.03" in w.get("message", "") for w in sw_ok):
+        return "FAIL", f"Expected low synthesis_cross_section_number warning for paper_card 25.03, got: {sw_ok}"
+
+    # 2. Off-by-one quote living PURELY in p_eff2 must STILL FAIL when anchored to p_eff1!
+    od_shift = tmp / "o24_shift"; od_shift.mkdir()
+    res_shift = copy.deepcopy(res_ok)
+    res_shift["key_findings"][0]["anchors"][0]["verbatim_quote"] = "Using 20% additional compute reaches the exact same test loss with 45% fewer updates."
+    common.save_json(od_shift / "result.json", res_shift)
+    rp_sh = work / "rep24_sh.json"
+    p_sh = _run("verify_notes.py", ["--result", str(od_shift / "result.json"), "--index", str(work / "doc_index.json"), "--plan", str(work / "case_plan.json"), "--output-dir", str(od_shift), "--report", str(rp_sh), "--strict"])
+    if p_sh.returncode == 0:
+        return "FAIL", "Purely next-paragraph off-by-one quote erroneously passed!"
+
+    # 3. Fabricated number 999.9 in paper_card must STILL trigger medium numeric_grounding_mismatch (never low!)
+    od_fab = tmp / "o24_fab"; od_fab.mkdir()
+    res_fab = copy.deepcopy(res_ok)
+    res_fab["paper_card"]["key_findings_summary"]["summary"] += " Fabricated score 999.9%."
+    common.save_json(od_fab / "result.json", res_fab)
+    rp_fab = work / "rep24_fab.json"
+    _run("verify_notes.py", ["--result", str(od_fab / "result.json"), "--index", str(work / "doc_index.json"), "--plan", str(work / "case_plan.json"), "--output-dir", str(od_fab), "--report", str(rp_fab), "--strict"])
+    sw_fab = common.load_json(rp_fab).get("structured_warnings", [])
+    if not any(w.get("severity") == "medium" and w.get("code") == "numeric_grounding_mismatch" and "999.9%" in w.get("message", "") for w in sw_fab):
+        return "FAIL", f"Fabricated paper_card number 999.9% did not trigger medium warning: {sw_fab}"
+
+    return "PASS", "v5.0 cross-block quote span, ML trade-off metrics, (A)/ResNet-34 A rows, off-by-one guard & macro-synthesis numeric tiering all PASS"
+
+
+def test_25_v50_pptx_xlsx_subdir_contract_merge_and_en_render(tmp: Path) -> TestResult:
+    """v5.0: Verify pure-stdlib PPTX/XLSX parsing, auto chunk plan + merge_chunks.py, contracted subdir output & 100% pure-English rendering."""
+    import re, typing, zipfile
+
+    # 1. Verify finalize_notes.py type hints evaluate cleanly (Optional imported!)
+    sys.path.insert(0, str(SCRIPTS_DIR))
+    import finalize_notes as fn_mod  # type: ignore
+    hints = typing.get_type_hints(fn_mod._resolve_companion_name)
+    if "explicit_arg" not in hints:
+        return "FAIL", "finalize_notes._resolve_companion_name type hints failed"
+
+    # 2. Create synthetic minimal PPTX & XLSX (pure stdlib zip/xml) + >12-section English paper with subdir contract
+    inp = tmp / "inp25"; work = tmp / "w25"; out = tmp / "o25"
+    inp.mkdir(); out.mkdir()
+    (inp / "case.json").write_text(json.dumps({
+        "case_id": "v50-full-01",
+        "output_language": "en",
+        "output_contract": {
+            "required_files": [
+                "/app/output/result.json",
+                "/app/output/reports/english_notes.md",
+                "/app/output/reports/cards.csv",
+                "/app/output/reports/kps.jsonl",
+            ]
+        }
+    }), encoding="utf-8")
+    (inp / "task.md").write_text("Output structured reading notes in English to /app/output/reports/english_notes.md.", encoding="utf-8")
+
+    # Minimal valid PPTX (2 slides)
+    with zipfile.ZipFile(inp / "poster.pptx", "w") as zp:
+        zp.writestr("ppt/slides/slide1.xml", '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Acoustic Aerogel Poster</a:t></a:r></a:p><a:p><a:r><a:t>Measured attenuation 18.4 dB at 1 kHz.</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>')
+        zp.writestr("ppt/slides/slide2.xml", '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"><p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>Conclusions</a:t></a:r></a:p><a:p><a:r><a:t>Stable up to 420 K under dry nitrogen.</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld></p:sld>')
+
+    # Minimal valid XLSX (1 sheet with sharedStrings + numeric cell)
+    with zipfile.ZipFile(inp / "supplement.xlsx", "w") as zx:
+        zx.writestr("xl/workbook.xml", '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheets><sheet name="BenchData" sheetId="1"/></sheets></workbook>')
+        zx.writestr("xl/sharedStrings.xml", '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><si><t>Sample</t></si><si><t>Attenuation_dB</t></si><si><t>AG-10</t></si></sst>')
+        zx.writestr("xl/worksheets/sheet1.xml", '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row><row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2"><v>18.4</v></c></row></sheetData></worksheet>')
+
+    # Also a 14-section Markdown paper to verify AUTO CHUNK WRITE PLAN (>12 core sections!)
+    sec_md = ["# Long English Study", ""] + [f"## {i}. Section Topic {i}\nObserved metric {10 + i}.5 units under 298 K dry nitrogen.\n" for i in range(1, 15)]
+    (inp / "main_paper.md").write_text("\n".join(sec_md), encoding="utf-8")
+
+    p_prep = _run("prepare_case.py", ["--input-dir", str(inp), "--work-dir", str(work), "--ocr", "never"])
+    if p_prep.returncode != 0:
+        return "FAIL", f"prepare_case failed on PPTX/XLSX/14-sec pack: {p_prep.stderr}"
+    idx = common.load_json(work / "doc_index.json")
+    docs_by_id = {d["doc_id"]: d for d in idx["documents"]}
+    if docs_by_id.get("poster", {}).get("backend") != "non_pdf(.pptx)" or docs_by_id["poster"]["total_pages"] != 2:
+        return "FAIL", f"PPTX parsing failed: {docs_by_id.get('poster')}"
+    if docs_by_id.get("supplement", {}).get("backend") != "non_pdf(.xlsx)" or not docs_by_id["supplement"].get("tables"):
+        return "FAIL", f"XLSX parsing failed: {docs_by_id.get('supplement')}"
+    chk_txt = (work / "contract_checklist.md").read_text(encoding="utf-8")
+    if "AUTO CHUNK WRITE PLAN" not in chk_txt or "merge_chunks.py" not in chk_txt:
+        return "FAIL", "prepare_case.py did not emit AUTO CHUNK WRITE PLAN for >12 sections!"
+
+    # 3. Test merge_chunks.py + finalize_notes.py with contracted subdirectory /app/output/reports/english_notes.md + pure English render
+    mp_doc = docs_by_id["main_paper"]
+    secs_out = []
+    for s in mp_doc["sections"]:
+        if s["sec_id"] == "S0":
+            continue
+        p0 = next((p for p in mp_doc["paragraphs"] if p["sec_id"] == s["sec_id"] and not p.get("is_heading")), None)
+        if not p0:
+            continue
+        secs_out.append({
+            "doc_id": "main_paper", "sec_id": s["sec_id"], "heading": s["heading"], "level": s["level"],
+            "page_start": 1, "page_end": 1, "summary": p0["text"],
+            "anchors": [{"doc_id": "main_paper", "pdf_page": 1, "sec_id": s["sec_id"], "para_idx": p0["para_idx"], "verbatim_quote": p0["text"]}],
+        })
+    p_slide = docs_by_id["poster"]["paragraphs"][1]
+    p_slide2 = docs_by_id["poster"]["paragraphs"][3]
+    p_xlsx = docs_by_id["supplement"]["paragraphs"][1]
+    poster_secs = [s for s in docs_by_id["poster"]["sections"] if s["sec_id"] != "S0"]
+    xlsx_secs = [s for s in docs_by_id["supplement"]["sections"] if s["sec_id"] != "S0"]
+    if len(poster_secs) < 2 or len(xlsx_secs) < 1:
+        return "FAIL", f"Expected >=2 PPTX slide sections & >=1 XLSX sheet section, got pptx={poster_secs}, xlsx={xlsx_secs}"
+    secs_out.append({
+        "doc_id": "poster", "sec_id": poster_secs[0]["sec_id"], "heading": poster_secs[0]["heading"], "level": 2,
+        "page_start": 1, "page_end": 1, "summary": p_slide["text"],
+        "anchors": [{"doc_id": "poster", "pdf_page": 1, "para_idx": p_slide["para_idx"], "verbatim_quote": p_slide["text"]}],
+    })
+    secs_out.append({
+        "doc_id": "poster", "sec_id": poster_secs[1]["sec_id"], "heading": poster_secs[1]["heading"], "level": 2,
+        "page_start": 2, "page_end": 2, "summary": p_slide2["text"],
+        "anchors": [{"doc_id": "poster", "pdf_page": 2, "para_idx": p_slide2["para_idx"], "verbatim_quote": p_slide2["text"]}],
+    })
+    secs_out.append({
+        "doc_id": "supplement", "sec_id": xlsx_secs[0]["sec_id"], "heading": xlsx_secs[0]["heading"], "level": 2,
+        "page_start": 1, "page_end": 1, "summary": "BenchData table reports AG-10 attenuation 18.4 dB.",
+        "anchors": [{"doc_id": "supplement", "pdf_page": 1, "para_idx": p_xlsx["para_idx"], "verbatim_quote": "| AG-10 | 18.4 |"}],
+    })
+    common.save_json(work / "c_meta.json", {
+        "case_id": "v50-full-01", "status": "completed", "output_language": "en",
+        "executive_summary": "English multi-format study verified across Markdown, PPTX, and XLSX.",
+        "paper_card": {
+            "title": "Long English Study", "authors": ["A. Researcher"], "year": 2026, "venue": "Test",
+            "research_question": {"summary": "Evaluate attenuation under dry nitrogen.", "anchors": [{"doc_id": "poster", "pdf_page": 1, "para_idx": p_slide["para_idx"], "verbatim_quote": p_slide["text"]}]},
+            "data_and_materials": {"summary": "AG-10 BenchData sheet.", "anchors": [{"doc_id": "supplement", "pdf_page": 1, "para_idx": p_xlsx["para_idx"], "verbatim_quote": "| AG-10 | 18.4 |"}]},
+            "method_and_conditions": {"summary": "Measured at 298 K under dry nitrogen.", "anchors": [secs_out[0]["anchors"][0]]},
+            "key_findings_summary": {"summary": "Attenuation reaches 18.4 dB at 1 kHz.", "anchors": [{"doc_id": "poster", "pdf_page": 1, "para_idx": p_slide["para_idx"], "verbatim_quote": p_slide["text"]}]},
+            "conclusions": {"summary": "Stable up to 420 K under dry nitrogen.", "anchors": [{"doc_id": "poster", "pdf_page": 2, "para_idx": docs_by_id["poster"]["paragraphs"][3]["para_idx"], "verbatim_quote": docs_by_id["poster"]["paragraphs"][3]["text"]}]},
+            "limitations_and_boundaries": {"summary": "Limited to dry nitrogen below 420 K.", "anchors": [{"doc_id": "poster", "pdf_page": 2, "para_idx": docs_by_id["poster"]["paragraphs"][3]["para_idx"], "verbatim_quote": docs_by_id["poster"]["paragraphs"][3]["text"]}]},
+        },
+        "sources": [{"doc_id": "main_paper", "pdf_page": 1}, {"doc_id": "poster", "pdf_page": 1}, {"doc_id": "supplement", "pdf_page": 1}],
+        "uncertainty": [], "change_records": [],
+    })
+    common.save_json(work / "c_sec1.json", {"sections": secs_out[:9]})
+    common.save_json(work / "c_sec2.json", {"sections": secs_out[9:]})
+    common.save_json(work / "c_find.json", {
+        "key_findings": [{
+            "id": "F1", "finding": "AG-10 achieves 18.4 dB acoustic attenuation at 1 kHz.",
+            "quantitative_evidence": "18.4 dB at 1 kHz", "preconditions": ["298 K dry nitrogen"],
+            "anchors": [
+                {"doc_id": "poster", "pdf_page": 1, "para_idx": p_slide["para_idx"], "verbatim_quote": p_slide["text"]},
+                {"doc_id": "supplement", "pdf_page": 1, "para_idx": p_xlsx["para_idx"], "verbatim_quote": "| AG-10 | 18.4 |"},
+            ],
+        }],
+        "knowledge_points": [{
+            "id": "KP1", "canonical_name": "Acoustic Attenuation", "category": "metric",
+            "definition": "Sound reduction in dB measured at 1 kHz.",
+            "anchors": [{"doc_id": "poster", "pdf_page": 1, "para_idx": p_slide["para_idx"], "verbatim_quote": p_slide["text"]}],
+        }],
+    })
+    p_mrg = _run("merge_chunks.py", ["--inputs", str(work / "c_meta.json"), str(work / "c_sec1.json"), str(work / "c_sec2.json"), str(work / "c_find.json"), "--out", str(out / "result.json")])
+    if p_mrg.returncode != 0:
+        return "FAIL", f"merge_chunks.py failed: {p_mrg.stderr}"
+
+    p_fin = _run("finalize_notes.py", ["--work-dir", str(work), "--output-dir", str(out)])
+    if p_fin.returncode != 0:
+        return "FAIL", f"finalize_notes failed on contracted subdir output: {p_fin.stdout}\n{p_fin.stderr}"
+    en_md_path = out / "reports" / "english_notes.md"
+    if not en_md_path.exists() or not (out / "reports" / "cards.csv").exists() or not (out / "reports" / "kps.jsonl").exists():
+        return "FAIL", "Contracted subdirectory deliverables (/reports/english_notes.md, cards.csv, kps.jsonl) were NOT created!"
+    en_md_txt = en_md_path.read_text(encoding="utf-8")
+    cjk_hits = re.findall(r"[\u4e00-\u9fff]+", en_md_txt)
+    if cjk_hits:
+        return "FAIL", f"English-target rendered Markdown leaked CJK text: {cjk_hits[:5]}"
+    return "PASS", "Pure-stdlib PPTX/XLSX parsing, AUTO CHUNK PLAN + merge_chunks.py, contracted subdir closure & 100% pure-English rendering all PASS"
+
+
 def main() -> int:
     tools = common.probe_runtime_tools()
     pdf_backends = [b for b in ("pymupdf", "pypdf", "PyPDF2") if tools["python_modules"].get(b)]
@@ -850,6 +1500,11 @@ def main() -> int:
         ("18_r6_full_contract_and_multidoc_coverage", test_18_r6_full_contract_and_multidoc_coverage),
         ("19_r7_office_preview_validation", test_19_r7_office_preview_validation),
         ("20_r8_long_section_split_and_budget_guard", test_20_r8_long_section_split_and_budget_guard),
+        ("21_a4_semantic_identity_6_mutations", test_21_a4_semantic_identity_6_mutations),
+        ("22_a5_a6_warning_gate_and_companion_mutations", test_22_a5_a6_warning_gate_and_companion_mutations),
+        ("23_v44_table_comparison_units_and_numeric_fixes", test_23_v44_table_comparison_units_and_numeric_fixes),
+        ("24_v50_cross_block_quote_metric_and_table_fixes", test_24_v50_cross_block_quote_metric_and_table_fixes),
+        ("25_v50_pptx_xlsx_subdir_contract_merge_and_en_render", test_25_v50_pptx_xlsx_subdir_contract_merge_and_en_render),
     ]
 
     passed = failed = skipped = 0

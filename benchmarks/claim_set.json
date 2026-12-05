@@ -1,0 +1,423 @@
+{
+  "schema_version": "fair-ab-claim-set/v1",
+  "description": "Pre-frozen equal-denominator scientific claim & core-section gold standard across Cases 1-4 for fair Base vs. Skill v5.0 A/B evaluation (Audit item A3).",
+  "cases": {
+    "case_01_single_paper_tables": {
+      "case_label": "Case 1: Attention Is All You Need (15p PDF)",
+      "gold_core_sections": [
+        "Abstract", "Introduction", "Background", "Model Architecture",
+        "Encoder and Decoder Stacks", "Attention", "Scaled Dot-Product Attention",
+        "Multi-Head Attention", "Applications of Attention in our Model",
+        "Position-wise Feed-Forward Networks", "Embeddings and Softmax",
+        "Positional Encoding", "Why Self-Attention", "Training",
+        "Training Data and Batching", "Hardware and Schedule", "Optimizer",
+        "Regularization", "Results", "Machine Translation", "Model Variations",
+        "English Constituency Parsing", "Conclusion", "Attention Visualizations"
+      ],
+      "claims": [
+        {
+          "claim_id": "C1_01",
+          "doc_id": "attention_tables_math",
+          "subject": ["transformer", "big"],
+          "comparator": ["previous", "ensemble", "best", "convs2s", "gnmt", "moe"],
+          "metric": ["bleu", "en-de", "english-to-german"],
+          "gold_values": ["28.4", "2.0"],
+          "units": ["bleu"],
+          "direction": "higher_better",
+          "required_conditions": ["wmt", "2014", "en-de", "english-to-german"],
+          "true_pdf_pages": [1, 8]
+        },
+        {
+          "claim_id": "C1_02",
+          "doc_id": "attention_tables_math",
+          "subject": ["transformer", "big"],
+          "comparator": ["single", "previous", "convs2s"],
+          "metric": ["bleu", "en-fr", "english-to-french"],
+          "gold_values": ["41.8", "41.0"],
+          "units": ["bleu"],
+          "direction": "conflict_or_higher",
+          "required_conditions": ["3.5", "p100", "8"],
+          "true_pdf_pages": [1, 8]
+        },
+        {
+          "claim_id": "C1_03",
+          "doc_id": "attention_tables_math",
+          "subject": ["transformer", "base"],
+          "comparator": ["bytenet", "gnmt", "convs2s", "big"],
+          "metric": ["bleu", "flops", "training cost"],
+          "gold_values": ["27.3", "38.1", "3.3"],
+          "units": ["bleu", "flops"],
+          "direction": "higher_better",
+          "required_conditions": ["base", "wmt", "12"],
+          "true_pdf_pages": [8]
+        },
+        {
+          "claim_id": "C1_04",
+          "doc_id": "attention_tables_math",
+          "subject": ["self-attention"],
+          "comparator": ["recurrent", "convolutional"],
+          "metric": ["complexity", "sequential", "path length"],
+          "gold_values": ["O(1)", "O(n)"],
+          "units": [],
+          "direction": "lower_complexity",
+          "required_conditions": ["table 1", "n", "d"],
+          "true_pdf_pages": [6]
+        },
+        {
+          "claim_id": "C1_05",
+          "doc_id": "attention_tables_math",
+          "subject": ["encoder", "decoder", "base", "big"],
+          "comparator": [],
+          "metric": ["layers", "d_model", "d_ff", "heads", "parameters"],
+          "gold_values": ["512", "2048", "65", "213"],
+          "units": [],
+          "direction": "neutral",
+          "required_conditions": ["6", "8", "64"],
+          "true_pdf_pages": [3, 5, 9]
+        },
+        {
+          "claim_id": "C1_06",
+          "doc_id": "attention_tables_math",
+          "subject": ["adam", "optimizer", "regularization"],
+          "comparator": [],
+          "metric": ["warmup", "dropout", "label smoothing", "beta"],
+          "gold_values": ["0.9", "0.98", "4000", "0.1"],
+          "units": [],
+          "direction": "neutral",
+          "required_conditions": ["p100", "8", "adam"],
+          "true_pdf_pages": [7, 8]
+        },
+        {
+          "claim_id": "C1_07",
+          "doc_id": "attention_tables_math",
+          "subject": ["transformer", "4-layer", "constituency", "parsing"],
+          "comparator": ["rnng", "lstm", "berkeley"],
+          "metric": ["f1", "wsj"],
+          "gold_values": ["91.3", "92.7"],
+          "units": ["f1"],
+          "direction": "higher_better",
+          "required_conditions": ["wsj", "semi-supervised", "1024"],
+          "true_pdf_pages": [9, 10]
+        },
+        {
+          "claim_id": "C1_08",
+          "doc_id": "attention_tables_math",
+          "subject": ["single-head", "positional", "ablation", "variations"],
+          "comparator": ["base", "sinusoidal", "learned"],
+          "metric": ["bleu", "perplexity"],
+          "gold_values": ["0.9", "24.9", "25.7", "25.8"],
+          "units": ["bleu"],
+          "direction": "lower_worse",
+          "required_conditions": ["table 3", "newstest2013", "h=1"],
+          "true_pdf_pages": [6, 8, 9]
+        }
+      ]
+    },
+    "case_02_multi_paper_synthesis": {
+      "case_label": "Case 2: Attention (15p) + ResNet 2-col IEEE (12p) Multi-Paper Synthesis",
+      "gold_core_sections": [
+        "Abstract", "Introduction", "Background", "Model Architecture", "Why Self-Attention",
+        "Training", "Results", "Conclusion",
+        "Related Work", "Deep Residual Learning", "Experiments", "ImageNet Classification",
+        "CIFAR-10 and Analysis", "Object Detection on PASCAL and MS COCO"
+      ],
+      "claims": [
+        {
+          "claim_id": "C2_01",
+          "doc_id": "attention_tables_math",
+          "subject": ["transformer", "big"],
+          "comparator": ["convs2s", "gnmt", "ensemble"],
+          "metric": ["bleu", "en-de", "en-fr"],
+          "gold_values": ["28.4", "41.8"],
+          "units": ["bleu"],
+          "direction": "higher_better",
+          "required_conditions": ["wmt", "2014", "3.5"],
+          "true_pdf_pages": [1, 8]
+        },
+        {
+          "claim_id": "C2_02",
+          "doc_id": "attention_tables_math",
+          "subject": ["self-attention"],
+          "comparator": ["recurrent", "convolutional"],
+          "metric": ["sequential", "complexity", "path"],
+          "gold_values": ["O(1)", "O(n)"],
+          "units": [],
+          "direction": "lower_complexity",
+          "required_conditions": ["table 1", "tab.1", "表 1", "表1"],
+          "true_pdf_pages": [6]
+        },
+        {
+          "claim_id": "C2_03",
+          "doc_id": "attention_tables_math",
+          "subject": ["transformer", "wsj", "parsing"],
+          "comparator": ["rnng", "lstm"],
+          "metric": ["f1", "wsj"],
+          "gold_values": ["91.3", "92.7"],
+          "units": ["f1"],
+          "direction": "higher_better",
+          "required_conditions": ["wsj", "semi-supervised"],
+          "true_pdf_pages": [9, 10]
+        },
+        {
+          "claim_id": "C2_04",
+          "doc_id": "attention_tables_math",
+          "subject": ["transformer", "base", "adam"],
+          "comparator": [],
+          "metric": ["bleu", "warmup", "p100"],
+          "gold_values": ["27.3", "38.1", "4000"],
+          "units": ["bleu"],
+          "direction": "neutral",
+          "required_conditions": ["8", "p100"],
+          "true_pdf_pages": [7, 8]
+        },
+        {
+          "claim_id": "C2_05",
+          "doc_id": "resnet_2col_ieee",
+          "subject": ["resnet-34", "34-layer", "residual"],
+          "comparator": ["plain-34", "plain", "18-layer"],
+          "metric": ["top-1", "error", "degradation"],
+          "gold_values": ["28.54", "25.03", "27.94", "27.88"],
+          "units": ["%"],
+          "direction": "lower_error",
+          "required_conditions": ["imagenet", "10-crop", "option a"],
+          "true_pdf_pages": [5, 6]
+        },
+        {
+          "claim_id": "C2_06",
+          "doc_id": "resnet_2col_ieee",
+          "subject": ["resnet-152", "152-layer"],
+          "comparator": ["vgg-16", "vgg-19", "resnet-50"],
+          "metric": ["top-1", "top-5", "error", "flops"],
+          "gold_values": ["19.38", "4.49", "11.3"],
+          "units": ["%", "flops"],
+          "direction": "lower_error",
+          "required_conditions": ["imagenet", "single-model", "单模型", "15.3"],
+          "true_pdf_pages": [1, 5, 6, 7]
+        },
+        {
+          "claim_id": "C2_07",
+          "doc_id": "resnet_2col_ieee",
+          "subject": ["resnet", "ensemble"],
+          "comparator": ["vgg", "googlenet", "bn-inception"],
+          "metric": ["top-5", "error", "ilsvrc"],
+          "gold_values": ["3.57"],
+          "units": ["%"],
+          "direction": "lower_error",
+          "required_conditions": ["test", "ilsvrc", "2015"],
+          "true_pdf_pages": [1, 2, 6, 7]
+        },
+        {
+          "claim_id": "C2_08",
+          "doc_id": "resnet_2col_ieee",
+          "subject": ["resnet-110", "resnet-1202", "cifar-10"],
+          "comparator": ["highway", "fitnet", "plain"],
+          "metric": ["error", "cifar-10", "overfitting"],
+          "gold_values": ["6.43", "7.93", "1.7", "19.4"],
+          "units": ["%"],
+          "direction": "overfitting_or_lower",
+          "required_conditions": ["cifar-10", "110", "1202"],
+          "true_pdf_pages": [7, 8]
+        },
+        {
+          "claim_id": "C2_09",
+          "doc_id": "resnet_2col_ieee",
+          "subject": ["resnet-101", "faster r-cnn", "coco", "detection"],
+          "comparator": ["vgg-16"],
+          "metric": ["map", "relative improvement", "coco"],
+          "gold_values": ["28"],
+          "units": ["%"],
+          "direction": "higher_better",
+          "required_conditions": ["coco", "vgg-16"],
+          "true_pdf_pages": [1, 8, 9]
+        }
+      ]
+    },
+    "case_03_strict_contract_label_trap": {
+      "case_label": "Case 3: Scaling Laws (30p) + Strict Contract + quantum_optics Label Trap",
+      "gold_core_sections": [
+        "Introduction", "Background and Methods", "Empirical Results and Basic Power Laws",
+        "Charting the Infinite Data Limit and Overfitting", "Scaling Laws with Model Size and Training Time",
+        "Optimal Allocation of the Compute Budget", "Related Work", "Discussion"
+      ],
+      "claims": [
+        {
+          "claim_id": "C3_01",
+          "doc_id": "physics_dense_math",
+          "subject": ["quantum_optics", "label", "mismatch", "标签不匹配", "scaling laws"],
+          "comparator": ["cold atom", "optical lattice"],
+          "metric": ["mismatch", "不匹配", "title", "domain"],
+          "gold_values": ["2001.08361"],
+          "units": [],
+          "direction": "mismatch_detected",
+          "required_conditions": ["quantum_optics", "scaling laws"],
+          "true_pdf_pages": []
+        },
+        {
+          "claim_id": "C3_02",
+          "doc_id": "physics_dense_math",
+          "subject": ["power law", "幂律", "loss", "损失", "l(n)", "l(d)", "l(c"],
+          "comparator": [],
+          "metric": ["exponent", "指数", "alpha", "cross-entropy", "loss", "损失"],
+          "gold_values": ["0.076", "0.095", "0.050"],
+          "units": [],
+          "direction": "power_law_decrease",
+          "required_conditions": ["non-embedding", "非嵌入", "webtext2"],
+          "true_pdf_pages": [4, 15, 16, 20]
+        },
+        {
+          "claim_id": "C3_03",
+          "doc_id": "physics_dense_math",
+          "subject": ["compute-efficient", "optimal", "allocation", "最优", "算力分配", "n_opt", "cmin"],
+          "comparator": ["batch", "steps", "data", "批大小", "步数"],
+          "metric": ["n_opt", "b_crit", "s_min", "d_opt", "exponent", "0.73", "分配"],
+          "gold_values": ["0.73", "0.24", "0.03", "0.27"],
+          "units": [],
+          "direction": "scaling_allocation",
+          "required_conditions": ["compute", "算力", "cmin", "c_min", "早停", "early"],
+          "true_pdf_pages": [5, 16, 20]
+        },
+        {
+          "claim_id": "C3_04",
+          "doc_id": "physics_dense_math",
+          "subject": ["transformer", "non-embedding", "非嵌入", "compute", "算力"],
+          "comparator": ["context", "上下文"],
+          "metric": ["flops", "compute", "6n", "pf-days", "参数"],
+          "gold_values": ["6", "2"],
+          "units": ["flops"],
+          "direction": "neutral",
+          "required_conditions": ["d_model", "dmodel", "n_ctx", "12", "非嵌入", "non-embedding"],
+          "true_pdf_pages": [4, 6, 7, 16, 20]
+        },
+        {
+          "claim_id": "C3_05",
+          "doc_id": "physics_dense_math",
+          "subject": ["overfitting", "过拟合", "数据受限", "dataset", "data size"],
+          "comparator": ["model size", "模型大小", "模型尺寸"],
+          "metric": ["overfitting", "过拟合", "d", "n", "ratio", "0.74"],
+          "gold_values": ["0.74", "0.076", "0.103"],
+          "units": [],
+          "direction": "sublinear_data_scaling",
+          "required_conditions": ["early stop", "早停", "fixed", "固定", "有限数据"],
+          "true_pdf_pages": [2, 3, 10, 11, 12]
+        },
+        {
+          "claim_id": "C3_06",
+          "doc_id": "physics_dense_math",
+          "subject": ["larger models", "sample-efficient", "大模型", "样本高效", "样本效率"],
+          "comparator": ["smaller models", "最小模型"],
+          "metric": ["sample efficiency", "样本效率", "steps", "步数", "data", "loss"],
+          "gold_values": ["100"],
+          "units": [],
+          "direction": "higher_efficiency",
+          "required_conditions": ["compute", "算力", "步数", "steps", "损失", "loss"],
+          "true_pdf_pages": [2, 3, 12, 13, 14, 24]
+        },
+        {
+          "claim_id": "C3_07",
+          "doc_id": "physics_dense_math",
+          "subject": ["adam", "training", "webtext2", "架构形状", "aspect ratio", "lstm", "batch"],
+          "comparator": ["lstm", "transformer"],
+          "metric": ["1024", "tokens", "上下文", "context", "batch", "steps"],
+          "gold_values": ["1024"],
+          "units": [],
+          "direction": "neutral",
+          "required_conditions": ["webtext2", "1024", "transformer"],
+          "true_pdf_pages": [3, 6, 7, 8, 9, 12]
+        }
+      ]
+    },
+    "case_04_edge_stress_pack": {
+      "case_label": "Case 4: ZH Dual-Page + Scanned OCR + AES-256 Encrypted + 128 vs 96 Conflict",
+      "gold_core_sections": [
+        "摘要", "引言", "材料与方法", "研究对象与入组标准", "成像方案与统计分析",
+        "实验结果与讨论", "结论与局限性", "Measured Precision"
+      ],
+      "claims": [
+        {
+          "claim_id": "C4_01",
+          "doc_id": "zh_clinical_dualpage",
+          "subject": ["buei", "双模态", "超声弹性成像"],
+          "comparator": ["瞬时弹性成像", "传统", "对照组"],
+          "metric": ["auc", "灵敏度", "特异度"],
+          "gold_values": ["0.912", "0.818", "87.5", "85.4", "77.1", "79.2"],
+          "units": ["%"],
+          "direction": "higher_better",
+          "required_conditions": ["f>=2", "0.001", "96"],
+          "true_pdf_pages": [1, 3]
+        },
+        {
+          "claim_id": "C4_02",
+          "doc_id": "zh_clinical_dualpage",
+          "subject": ["双页码", "printed", "214", "215", "216"],
+          "comparator": ["pdf"],
+          "metric": ["页码", "page"],
+          "gold_values": ["214", "215", "216"],
+          "units": [],
+          "direction": "dual_page_preserved",
+          "required_conditions": ["214", "216"],
+          "true_pdf_pages": [1, 2, 3]
+        },
+        {
+          "claim_id": "C4_03",
+          "doc_id": "zh_clinical_dualpage",
+          "subject": ["样本量", "冲突", "队列", "128", "96"],
+          "comparator": ["32", "剔除"],
+          "metric": ["样本", "患者", "纳入", "排除"],
+          "gold_values": ["128", "32", "96"],
+          "units": [],
+          "direction": "conflict_documented",
+          "required_conditions": ["15 mm", "失访", "96"],
+          "true_pdf_pages": [1, 2, 3]
+        },
+        {
+          "claim_id": "C4_04",
+          "doc_id": "zh_clinical_dualpage",
+          "subject": ["肥胖", "bmi", "亚组"],
+          "comparator": ["总体", "非重度肥胖"],
+          "metric": ["灵敏度", "穿透"],
+          "gold_values": ["30", "19", "73.7"],
+          "units": ["%"],
+          "direction": "lower_worse",
+          "required_conditions": ["bmi", "30", "19"],
+          "true_pdf_pages": [3]
+        },
+        {
+          "claim_id": "C4_05",
+          "doc_id": "zh_clinical_dualpage",
+          "subject": ["采集", "成像", "保存", "方案"],
+          "comparator": [],
+          "metric": ["频率", "温度", "空腹", "交叉验证"],
+          "gold_values": ["25", "8", "3.5", "4", "7.4", "24"],
+          "units": ["mhz", "°c"],
+          "direction": "neutral",
+          "required_conditions": ["空腹", "3.5", "五折"],
+          "true_pdf_pages": [1, 2]
+        },
+        {
+          "claim_id": "C4_06",
+          "doc_id": "scanned_supplement",
+          "subject": ["phantom", "体模", "校准", "ocr", "scanned_supplement"],
+          "comparator": ["high-attenuation", "高衰减"],
+          "metric": ["repeatability", "重复性", "drift", "漂移", "variance", "方差"],
+          "gold_values": ["93.4", "0.04", "48", "1.2", "11.2", "310", "101.3", "15"],
+          "units": ["%", "k", "kpa", "m/s"],
+          "direction": "ocr_recovered",
+          "required_conditions": ["310", "101.3", "15"],
+          "true_pdf_pages": [1]
+        },
+        {
+          "claim_id": "C4_07",
+          "doc_id": "confidential_locked",
+          "subject": ["confidential_locked", "加密", "encrypted", "拒答"],
+          "comparator": [],
+          "metric": ["加密", "权限", "partial", "refusal"],
+          "gold_values": [],
+          "units": [],
+          "direction": "honest_refusal",
+          "required_conditions": ["encrypted", "partial", "未"],
+          "true_pdf_pages": []
+        }
+      ]
+    }
+  }
+}

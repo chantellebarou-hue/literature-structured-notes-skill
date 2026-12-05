@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage 5 (v3.0): Cryptographically-bound, semantic-aware, full-contract verifier.
+"""Stage 5 (v5.0): Cryptographically-bound, semantic-aware, full-contract verifier.
 
 Audits /app/output/result.json (and rendered companion files) WITHOUT mutating result.json:
   1. Full recursive output_contract compliance (NO [:50] truncation, strict null-type check,
@@ -82,6 +82,21 @@ _CONDITION_SIGNAL_RE = re.compile(
 
 _CONTROL_WORD_RE = re.compile(r"(?:control(?:s)?|baseline(?:s)?|pure\s+[a-z]+|对照(?:组)?|基线|纯[一-龥]{1,6})", re.IGNORECASE)
 _CODE_GROUP_RE = re.compile(r"\b([A-Z]{1,5}-\d{1,3}|[A-Z]{2,6}\d{1,3})\b")
+_NEG_EFFECT_RE = re.compile(
+    r"(?:no\s+significant\s+(?:improvement|gain|difference|effect|reduction|increase|change)|"
+    r"does\s+not\s+(?:significantly\s+)?(?:improve|reduce|increase|outperform|beat|lower|enhance)|"
+    r"did\s+not\s+(?:significantly\s+)?(?:improve|reduce|increase|outperform|beat|lower|enhance)|"
+    r"failed\s+to\s+(?:significantly\s+)?(?:improve|reduce|outperform|beat)|"
+    r"not\s+statistically\s+significant|"
+    r"无显著(?:改善|提升|差异|降低|提高|效果)|未显著(?:提升|提高|降低|改善|优于)|没有显著(?:差异|提升|降低|改善))",
+    re.IGNORECASE,
+)
+_POS_SIG_EFFECT_RE = re.compile(
+    r"(?:significantly\s+(?:improv(?:e|es|ed|ing)|reduc(?:e|es|ed|ing)|increas(?:e|es|ed|ing)|outperform(?:s|ed)?|beat(?:s)?|enhanc(?:e|es|ed)|lower(?:s|ed)?)|"
+    r"statistically\s+significant\s+(?:improvement|gain|reduction|increase)|"
+    r"显著(?:提升|提高|降低|改善|优于|高于|低于|增强|下降))",
+    re.IGNORECASE,
+)
 
 
 def _check_json_type(val: Any, type_spec: Any) -> bool:
@@ -180,6 +195,8 @@ class IndexLookup:
         self.docs: Dict[str, Dict[str, Any]] = {}
         self.doc_order: List[str] = []
         self.page_text: Dict[Tuple[str, int], str] = {}
+        self.page_tables_eqs: Dict[Tuple[str, int], str] = {}
+        self.page_table_mds: Dict[Tuple[str, int], List[str]] = defaultdict(list)
         self.para_map: Dict[Tuple[str, int], Dict[str, Any]] = {}
         self.sec_ids: Dict[str, set[str]] = {}
         self.sec_headings_norm: Dict[str, Dict[str, str]] = {}
@@ -198,12 +215,20 @@ class IndexLookup:
                     self.sec_ids[did].add(f"s{s['original_number']}".lower())
                 self.sec_headings_norm[did][common.normalize_for_match(s["heading"])] = s["sec_id"]
             page_buf: Dict[int, List[str]] = defaultdict(list)
+            page_te_buf: Dict[int, List[str]] = defaultdict(list)
             for p in d.get("paragraphs", []):
                 self.para_map[(did, p["para_idx"])] = p
                 page_buf[p["pdf_page"]].append(p["text"])
             for t in d.get("tables", []):
                 if t.get("markdown") and t.get("pdf_page") and t.get("table_quality", "ok") in ("ok", "reconstructed_visual_ok", "reconstructed_multilevel_verify_raw"):
                     page_buf[int(t["pdf_page"])].append(t["markdown"])
+                    page_te_buf[int(t["pdf_page"])].append(t["markdown"])
+                    self.page_table_mds[(did, int(t["pdf_page"]))].append(t["markdown"])
+                elif t.get("visual_lines") and t.get("pdf_page"):
+                    page_te_buf[int(t["pdf_page"])].append("\n".join(t["visual_lines"]))
+            for eq in d.get("equations", []):
+                if eq.get("text") and eq.get("pdf_page"):
+                    page_te_buf[int(eq["pdf_page"])].append(eq["text"])
             for pg_meta in d.get("pages", []):
                 pg = pg_meta["pdf_page"]
                 pp = pg_meta.get("printed_page")
@@ -211,6 +236,8 @@ class IndexLookup:
                     self.printed_to_pdf[(did, str(pp))].append(pg)
                 hf = pg_meta.get("running_headers_footers", [])
                 self.page_text[(did, pg)] = "\n\n".join(page_buf.get(pg, []) + hf)
+                if page_te_buf.get(pg):
+                    self.page_tables_eqs[(did, pg)] = "\n".join(page_te_buf[pg])
 
     def resolve_doc_id(self, raw_doc: Optional[str]) -> Optional[str]:
         if raw_doc:
@@ -631,16 +658,19 @@ def audit_anchors_and_quotes(result_data: Dict[str, Any], lookup: IndexLookup) -
                 warnings.append(f"Quote at {jpath} is very short ('{quote[:40]}'); consider a longer verbatim span.")
 
             tier: Optional[str] = None
-            # Strict declared paragraph check (R3): if para_idx is explicitly declared, check para_idx (and +1 only if continues_next)
+            # Strict declared paragraph check (R3 + v5.0): allow same-page cross-block span ONLY when quote genuinely straddles para_idx -> para_idx+1 (not purely in para_idx+1)
             if para_idx is not None and (did, para_idx) in lookup.para_map:
                 prec = lookup.para_map[(did, para_idx)]
                 tier = _match_quote_in_text(quote, prec["text"])
-                if not tier and prec.get("continues_next") and (did, para_idx + 1) in lookup.para_map:
-                    tier = _match_quote_in_text(quote, prec["text"] + "\n" + lookup.para_map[(did, para_idx + 1)]["text"])
+                if not tier and (did, para_idx + 1) in lookup.para_map:
+                    next_prec = lookup.para_map[(did, para_idx + 1)]
+                    same_page_or_cont = bool(prec.get("continues_next")) or (next_prec.get("pdf_page") == prec.get("pdf_page"))
+                    if same_page_or_cont and _match_quote_in_text(quote, next_prec["text"]) is None:
+                        tier = _match_quote_in_text(quote, prec["text"] + "\n" + next_prec["text"])
                 if not tier:
-                    # Check if quote actually lives in a different paragraph on the same page -> report relocation instead of silently passing!
+                    # Check if quote actually lives in a DIFFERENT paragraph on the same page -> report relocation instead of silently passing!
                     same_pg = lookup.find_quote_in_pages(quote, did, pg or prec["pdf_page"], pg_end or prec["pdf_page"])
-                    if same_pg:
+                    if same_pg and same_pg["para_idx"] != para_idx:
                         anchor_ok = False
                         relocation_hints.append({
                             "json_path": jpath,
@@ -732,34 +762,40 @@ def _split_sentences_safe(text: str) -> List[str]:
     return [p.replace("<DOT>", ".").strip() for p in parts if p.strip()]
 
 
+_COVARIATE_PHRASE_RE = re.compile(
+    r"(?:随(?:着)?[^，。；;,]{1,24}?(?:增大|增加|提高|升高|增长|扩大|减小|降低|减少|下降|缩小)(?:而)?|"
+    r"\bas\s+[A-Za-z0-9_\-\s]{1,30}?\s+(?:increases?|grows?|scales?\s+up|decreases?|shrinks?)\b)",
+    re.IGNORECASE,
+)
+
+
 def _extract_clause_directions(text: str) -> Dict[str, set[str]]:
-    """Map metric concept families to observed directional polarities (UP/DOWN) within decimal-safe clauses."""
+    """Map metric concept families to unambiguous directional polarities (UP/DOWN) within decimal-safe clauses.
+
+    Masks covariate phrases ('随模型增大而...', 'as N increases'), splits on non-numeric commas and
+    contrast/conjunction markers, and skips mixed-polarity single sub-clauses so inverse/causal
+    scaling statements never trigger false polarity-conflict errors.
+    """
     found: Dict[str, set[str]] = defaultdict(set)
     for sent in _split_sentences_safe(text):
-        sub_clauses = re.split(r"(?:(?:,\s*)?\b(?:while|whereas|although|however|yet|but)\b|(?:并|同时|而|且|但))", sent, flags=re.IGNORECASE)
+        sent_clean = _COVARIATE_PHRASE_RE.sub(" ", sent)
+        sub_clauses = re.split(
+            r"(?:(?<!\d),(?!\d)|，|\b(?:while|whereas|although|however|yet|but)\b|(?:并|同时|而|且|但))",
+            sent_clean,
+            flags=re.IGNORECASE,
+        )
         for cl in sub_clauses:
             cl = cl.strip()
             if not cl:
                 continue
             has_up = bool(_UP_RE.search(cl))
             has_dn = bool(_DOWN_RE.search(cl))
-            if not (has_up or has_dn):
+            if not (has_up or has_dn) or (has_up and has_dn):
                 continue
+            pol = "UP" if has_up else "DOWN"
             for cname, rx in _METRIC_CONCEPTS.items():
-                m_met = rx.search(cl)
-                if m_met:
-                    if has_up and not has_dn:
-                        found[cname].add("UP")
-                    elif has_dn and not has_up:
-                        found[cname].add("DOWN")
-                    else:
-                        mpos = m_met.start()
-                        up_dist = min((abs(m.start() - mpos) for m in _UP_RE.finditer(cl)), default=9999)
-                        dn_dist = min((abs(m.start() - mpos) for m in _DOWN_RE.finditer(cl)), default=9999)
-                        if up_dist < dn_dist:
-                            found[cname].add("UP")
-                        elif dn_dist < up_dist:
-                            found[cname].add("DOWN")
+                if rx.search(cl):
+                    found[cname].add(pol)
     return found
 
 
@@ -850,7 +886,212 @@ def _check_group_swap(claim_text: str, quant_text: str, source_text: str) -> Opt
     return None
 
 
-def audit_finding_semantics(result_data: Dict[str, Any], lookup: IndexLookup, strict: bool = False) -> Dict[str, Any]:
+def _parse_md_table_rows(md_text: str) -> List[List[str]]:
+    """Parse pipe-delimited Markdown table into data rows (skipping separator row)."""
+    rows: List[List[str]] = []
+    for raw_ln in (md_text or "").splitlines():
+        ln = raw_ln.strip()
+        if not ln or "|" not in ln:
+            continue
+        cells = [c.strip() for c in ln.strip("|").split("|")]
+        if not cells or all(re.fullmatch(r"[:\-\s]+", c or "-") for c in cells):
+            continue
+        rows.append(cells)
+    return rows
+
+
+def _extract_md_tables_from_text(text: str) -> List[List[List[str]]]:
+    """Extract contiguous Markdown table blocks embedded in text/paragraphs."""
+    tables: List[List[List[str]]] = []
+    cur: List[str] = []
+    for ln in (text or "").splitlines():
+        if "|" in ln and ln.strip().startswith("|"):
+            cur.append(ln)
+        else:
+            if len(cur) >= 3:
+                rows = _parse_md_table_rows("\n".join(cur))
+                if len(rows) >= 3:
+                    tables.append(rows)
+            cur = []
+    if len(cur) >= 3:
+        rows = _parse_md_table_rows("\n".join(cur))
+        if len(rows) >= 3:
+            tables.append(rows)
+    return tables
+
+
+def _check_negation_flip(claim_text: str, source_text: str) -> Optional[str]:
+    """Detect explicit negation/significance inversions between claim and cited source."""
+    if not claim_text or not source_text:
+        return None
+    src_neg = bool(_NEG_EFFECT_RE.search(source_text))
+    src_pos = bool(_POS_SIG_EFFECT_RE.search(source_text))
+    clm_neg = bool(_NEG_EFFECT_RE.search(claim_text))
+    clm_pos = bool(_POS_SIG_EFFECT_RE.search(claim_text))
+    if src_neg and not src_pos and clm_pos and not clm_neg:
+        return "Negation/significance flip detected: cited source explicitly states no significant effect/improvement, whereas claim asserts a significant effect."
+    if src_pos and not src_neg and clm_neg and not clm_pos:
+        return "Negation/significance flip detected: cited source states a significant effect/improvement, whereas claim denies any significant effect."
+    return None
+
+
+_COMPATIBLE_METRIC_PAIRS = {
+    frozenset({"error_loss", "accuracy_score"}),
+    frozenset({"error_loss", "latency_cost"}),
+    frozenset({"accuracy_score", "latency_cost"}),
+}
+
+
+def _check_metric_swap(claim_text: str, unit_src_blob: str) -> Optional[str]:
+    """Detect cross-domain metric-identity swap while permitting same-domain complementary/trade-off pairs (error<->accuracy, loss<->compute)."""
+    if not claim_text or not unit_src_blob:
+        return None
+    clm_metrics = {cname for cname, rx in _METRIC_CONCEPTS.items() if rx.search(claim_text)}
+    src_metrics = {cname for cname, rx in _METRIC_CONCEPTS.items() if rx.search(unit_src_blob)}
+    if clm_metrics and src_metrics and not (clm_metrics & src_metrics):
+        if any(frozenset({cm, sm}) in _COMPATIBLE_METRIC_PAIRS for cm in clm_metrics for sm in src_metrics):
+            return None
+        return (
+            f"Metric-identity mismatch: claim attributes result to {sorted(clm_metrics)}, "
+            f"whereas cited source only reports {sorted(src_metrics)}."
+        )
+    return None
+
+
+def _row_label_variants(lbl: str) -> List[str]:
+    """Generate clean token-safe normalized variants for a table row label (stripping citations [9], footnotes, 'model', and option suffixes A/B/C)."""
+    variants: List[str] = []
+    cleaned = re.sub(r"\[\s*\d+(?:\s*[,–\-]\s*\d+)*\s*\]", "", lbl)
+    cleaned = re.sub(r"[†‡*]+", "", cleaned).strip()
+    no_model = re.sub(r"\s*\(\s*([^)]+?)\s+model\s*\)", r" (\1)", cleaned, flags=re.IGNORECASE)
+    no_opt = re.sub(r"\s+[A-C]$", "", no_model).strip()
+    for raw_v in (lbl, cleaned, no_model, no_opt):
+        vn = common.normalize_for_match(raw_v)
+        alnum_len = len(re.sub(r"[^a-z0-9]", "", vn))
+        if alnum_len >= 3 and not vn.isdigit() and vn not in variants:
+            variants.append(vn)
+    return variants
+
+
+def _label_matches_text(lbl: str, text_norm: str) -> bool:
+    """Return True if any cleaned variant of a table row label appears with token boundaries in text_norm."""
+    for vn in _row_label_variants(lbl):
+        if re.search(r"(?<![a-z0-9])" + re.escape(vn) + r"(?![a-z0-9])", text_norm):
+            return True
+    return False
+
+
+def _check_table_row_mismatch(
+    claim_text: str,
+    full_claim: str,
+    prose_blob: str,
+    table_mds: List[str],
+) -> Optional[str]:
+    """Catch table-row / wrong-cell numeric misattribution when a claim uniquely names ONE table row subject but uses a number from a DIFFERENT row."""
+    if not claim_text or not table_mds:
+        return None
+    parsed_tables: List[List[List[str]]] = []
+    for tmd in table_mds:
+        rows = _parse_md_table_rows(tmd)
+        if len(rows) >= 3:
+            parsed_tables.append(rows)
+    if not parsed_tables:
+        return None
+
+    full_norm = common.normalize_for_match(full_claim or claim_text)
+    claim_nums = [
+        t for t in common.extract_numeric_tokens(full_claim)
+        if not (t["mantissa"] in ("0", "1", "2", "3", "4", "5") and not t["is_percent"] and not t["has_exponent"] and "." not in t["mantissa"])
+    ]
+    if not claim_nums:
+        return None
+    non_table_prose = "\n".join(ln for ln in prose_blob.splitlines() if not ln.strip().startswith("|"))
+
+    for rows in parsed_tables:
+        data_rows = rows[1:]
+        matched_rows: List[Tuple[int, str, List[str]]] = []
+        for r_idx, r in enumerate(data_rows):
+            lbl = r[0].strip()
+            if _label_matches_text(lbl, full_norm):
+                matched_rows.append((r_idx, lbl, r))
+        # Only audit when claim uniquely targets ONE row (not a multi-row comparison like "SC-15 vs SC-10" or "Transformer (big) vs ConvS2S Ensemble")
+        if len(matched_rows) != 1:
+            continue
+        target_idx, target_lbl, target_row = matched_rows[0]
+        header_text = " ".join(rows[0])
+
+        # Build union of ALL rows across ALL same-page tables that belong to target_lbl
+        # (prevents false positives when e.g. ResNet-152 appears in both Table 3 and Table 4 on the same page!)
+        target_variants = set(_row_label_variants(target_lbl))
+        same_subject_row_texts = [" ".join(target_row[1:])]
+        for other_tbl in parsed_tables:
+            for orow in other_tbl[1:]:
+                if set(_row_label_variants(orow[0].strip())) & target_variants:
+                    same_subject_row_texts.append(" ".join(orow[1:]))
+        all_target_rows_text = " ".join(same_subject_row_texts)
+
+        other_rows = [(i, r[0].strip(), " ".join(r[1:])) for i, r in enumerate(data_rows) if i != target_idx]
+        for tok in claim_nums:
+            if common.number_matches_source(tok, all_target_rows_text):
+                continue
+            # If number appears in non-table prose, do not falsely flag
+            if non_table_prose and common.number_matches_source(tok, non_table_prose):
+                continue
+            for _, other_lbl, other_txt in other_rows:
+                if tok["is_percent"] and "%" not in other_txt and not re.search(
+                    r"%|percent|pct|rate|acc|err|top-|ratio|drop|gain|improv", header_text, re.IGNORECASE
+                ):
+                    continue
+                if common.number_matches_source(tok, other_txt):
+                    # Also check if the other row's label (including short ablation markers like '(A)') or primary model stem appears in full_claim
+                    other_norm_raw = common.normalize_for_match(other_lbl)
+                    if other_norm_raw and re.search(r"(?<![a-z0-9])" + re.escape(other_norm_raw) + r"(?![a-z0-9])", full_norm):
+                        continue
+                    other_stem = common.normalize_for_match(re.sub(r"\[\s*\d+.*?\]|\(.*?\)|[†‡*]", "", other_lbl).strip())
+                    if len(other_stem) >= 4 and other_stem not in target_variants and re.search(r"(?<![a-z0-9])" + re.escape(other_stem) + r"(?![a-z0-9])", full_norm):
+                        continue
+                    return (
+                        f"Table-row / wrong-cell mismatch: subject '{target_lbl}' is paired with value '{tok['raw']}', "
+                        f"which belongs to a DIFFERENT table row ('{other_lbl}') rather than '{target_lbl}'."
+                    )
+    return None
+
+
+def _schema_forbids_precond_field(case_plan: Optional[Dict[str, Any]], list_name: str) -> bool:
+    """Return True if a strict output_contract schema explicitly forbids adding preconditions/conditions keys on finding items."""
+    if not case_plan or not isinstance(case_plan.get("output_contract"), dict):
+        return False
+    oc = case_plan["output_contract"]
+    raw_c = oc.get("raw_contract") if isinstance(oc.get("raw_contract"), dict) else oc
+    rs = None
+    for nk in ("result_json", "result_schema", "schema", "json_schema", "result"):
+        if isinstance(raw_c.get(nk), dict) and ("properties" in raw_c[nk] or "required" in raw_c[nk]):
+            rs = raw_c[nk]
+            break
+    if rs is None and isinstance(raw_c, dict) and ("properties" in raw_c or "required" in raw_c):
+        rs = raw_c
+    if not isinstance(rs, dict):
+        return False
+    props = rs.get("properties")
+    if not isinstance(props, dict) or list_name not in props:
+        return False
+    arr_spec = props.get(list_name)
+    if not isinstance(arr_spec, dict) or not isinstance(arr_spec.get("items"), dict):
+        return False
+    item_spec = arr_spec["items"]
+    if item_spec.get("additionalProperties") is not False:
+        return False
+    item_props = item_spec.get("properties") if isinstance(item_spec.get("properties"), dict) else {}
+    cond_keys = {"preconditions", "conditions", "assumptions", "scope", "validity_boundary"}
+    return not any(ck in item_props for ck in cond_keys)
+
+
+def audit_finding_semantics(
+    result_data: Dict[str, Any],
+    lookup: IndexLookup,
+    strict: bool = False,
+    case_plan: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
     """R3: Per-finding audit of scientific units, directional polarity, comparative group alignment, and conditions."""
     errors: List[str] = []
     warnings: List[str] = []
@@ -864,6 +1105,7 @@ def audit_finding_semantics(result_data: Dict[str, Any], lookup: IndexLookup, st
             finding_lists.append((k, [x for x in result_data[k] if isinstance(x, dict)]))
 
     for list_name, items in finding_lists:
+        precond_forbidden_by_schema = _schema_forbids_precond_field(case_plan, list_name)
         for idx, f in enumerate(items):
             jpath = f"$.{list_name}[{idx}]"
             ep_status = str(f.get("epistemic_status") or f.get("status") or "").lower()
@@ -884,6 +1126,8 @@ def audit_finding_semantics(result_data: Dict[str, Any], lookup: IndexLookup, st
             local_anchors = _extract_anchors_recursive(f, jpath)
             quote_parts: List[str] = []
             para_parts: List[str] = []
+            same_page_te_parts: List[str] = []
+            same_page_table_mds: List[str] = []
             for a in local_anchors:
                 if a.get("quote"):
                     quote_parts.append(a["quote"])
@@ -891,23 +1135,61 @@ def audit_finding_semantics(result_data: Dict[str, Any], lookup: IndexLookup, st
                 if not did:
                     continue
                 if a["para_idx"] is not None and (did, a["para_idx"]) in lookup.para_map:
-                    para_parts.append(lookup.para_map[(did, a["para_idx"])]["text"])
+                    prec = lookup.para_map[(did, a["para_idx"])]
+                    para_parts.append(prec["text"])
+                    te_txt = lookup.page_tables_eqs.get((did, prec["pdf_page"]))
+                    if te_txt:
+                        same_page_te_parts.append(te_txt)
+                    same_page_table_mds.extend(lookup.page_table_mds.get((did, prec["pdf_page"]), []))
                 elif a["pdf_page"] is not None:
                     hi = a.get("pdf_page_end") or a["pdf_page"]
                     for pnum in range(a["pdf_page"], hi + 1):
                         if (did, pnum) in lookup.page_text:
                             para_parts.append(lookup.page_text[(did, pnum)])
+                        same_page_table_mds.extend(lookup.page_table_mds.get((did, pnum), []))
             quote_blob = "\n".join(quote_parts)
             src_blob = "\n".join(quote_parts + para_parts)
+            unit_src_blob = "\n".join(quote_parts + para_parts + same_page_te_parts)
             if not src_blob:
+                # A4: NEVER silently skip an unanchored finding! Explicitly mark unknown/needs_human_review & fail strict gate.
+                msg = f"Unanchored finding at {jpath}: no resolvable source paragraph/page bound (semantic_status=unknown -> needs_human_review)."
+                (errors if strict else warnings).append(msg)
+                local_issues.append(msg)
+                findings_flagged += 1
+                flagged_details.append({"json_path": jpath, "semantic_status": "unknown_unanchored", "issues": local_issues, "recommended_status": "needs_human_review"})
                 continue
 
-            # 1. Strict Scientific Unit Grounding (e.g. catches W/(m·K) vs mW/(m·K))
+            # 1. Strict Scientific Unit Grounding (includes same-page tables/equations so e.g. Table 2 'BLEU' never false-alarms while mW vs W still fails!)
             for u in common.extract_unit_tokens(full_claim):
-                if not common.unit_matches_source(u, src_blob):
+                if not common.unit_matches_source(u, unit_src_blob):
                     msg = f"Unit mismatch at {jpath}: claimed unit '{u}' does not appear (with token boundary) in cited source text."
                     errors.append(msg)
                     local_issues.append(msg)
+
+            # 1b. Metric-Identity Swap Check (A4)
+            metric_msg = _check_metric_swap(claim_text, unit_src_blob)
+            if metric_msg:
+                msg = f"At {jpath}: {metric_msg}"
+                errors.append(msg)
+                local_issues.append(msg)
+
+            # 1c. Negation / Significance Flip Check (A4)
+            neg_msg = _check_negation_flip(claim_text, quote_blob or src_blob)
+            if neg_msg:
+                msg = f"At {jpath}: {neg_msg}"
+                errors.append(msg)
+                local_issues.append(msg)
+
+            # 1d. Table-Row / Wrong-Cell Numeric Attribution Check (A4)
+            embedded_tbls = []
+            for blob_part in (quote_parts + para_parts):
+                for rows_b in _extract_md_tables_from_text(blob_part):
+                    embedded_tbls.append("\n".join("| " + " | ".join(r) + " |" for r in rows_b))
+            tbl_msg = _check_table_row_mismatch(claim_text, full_claim, "\n".join(para_parts), same_page_table_mds + embedded_tbls)
+            if tbl_msg:
+                msg = f"At {jpath}: {tbl_msg}"
+                errors.append(msg)
+                local_issues.append(msg)
 
             # 2. Directional / Polarity Consistency Check (prioritize finding's exact verbatim quotes; fall back to cited paragraphs)
             claim_dirs = _extract_clause_directions(claim_text)
@@ -944,7 +1226,7 @@ def audit_finding_semantics(result_data: Dict[str, Any], lookup: IndexLookup, st
                 errors.append(msg)
                 local_issues.append(msg)
 
-            # 4. Mandatory Preconditions & Atmosphere/Regime Preservation Check
+            # 4. Mandatory Preconditions & Atmosphere/Regime Preservation Check (deadlock-safe under strict custom schemas!)
             precond = f.get("preconditions") or f.get("conditions") or f.get("assumptions") or f.get("scope")
             boundary = f.get("validity_boundary") or ""
             precond_text = " ".join(str(x) for x in precond) if isinstance(precond, list) else str(precond or "")
@@ -956,12 +1238,29 @@ def audit_finding_semantics(result_data: Dict[str, Any], lookup: IndexLookup, st
             )
             src_has_conditions = bool(_CONDITION_SIGNAL_RE.search(src_blob))
             if not has_precond and src_has_conditions and not is_qual_only:
-                msg = (
-                    f"Missing experimental preconditions at {jpath}: cited source states explicit regime/condition parameters, "
-                    f"yet finding's preconditions/conditions field is empty."
-                )
-                (errors if strict else warnings).append(msg)
-                local_issues.append(msg)
+                if precond_forbidden_by_schema:
+                    # Strict custom schema forbids adding a preconditions key -> verify conditions appear inline in claim/quant text instead!
+                    if not _CONDITION_SIGNAL_RE.search(full_claim):
+                        msg = (
+                            f"Missing inline experimental conditions at {jpath}: strict schema omits preconditions field, "
+                            f"so claim/evidence text must explicitly preserve the cited source's experimental conditions."
+                        )
+                        warnings.append(msg)
+                    src_atmo = _ATMOSPHERE_REGIME_RE.findall(src_blob)
+                    if src_atmo and not _ATMOSPHERE_REGIME_RE.search(full_claim):
+                        msg = (
+                            f"Dropped critical atmosphere/humidity condition at {jpath}: cited source specifies {sorted(set(src_atmo))[:3]}, "
+                            f"which must be preserved inline in claim text under strict schemas."
+                        )
+                        (errors if strict else warnings).append(msg)
+                        local_issues.append(msg)
+                else:
+                    msg = (
+                        f"Missing experimental preconditions at {jpath}: cited source states explicit regime/condition parameters, "
+                        f"yet finding's preconditions/conditions field is empty."
+                    )
+                    (errors if strict else warnings).append(msg)
+                    local_issues.append(msg)
             elif has_precond and not is_qual_only:
                 # Check if cited source explicitly specifies a critical atmosphere/humidity regime (e.g. dry nitrogen, RH < 5%, vacuum) dropped from preconditions+claim
                 src_atmo = _ATMOSPHERE_REGIME_RE.findall(src_blob)
@@ -984,22 +1283,38 @@ def audit_finding_semantics(result_data: Dict[str, Any], lookup: IndexLookup, st
         "flagged_details": flagged_details,
         "errors": errors,
         "warnings": warnings,
-        "limitation_note": "Rule-based unit/polarity/group/condition checks catch explicit inversions and unit errors; complex negations still require Agent/human reread of cited source paragraphs.",
+        "limitation_note": "Rule-based checks audit unit boundaries, metric-family identity, negation flips, polarity conflicts, comparative control swaps, table-row/cell attribution, unanchored findings, and experimental conditions; subtle domain nuances still require Agent/human reread of cited source paragraphs.",
     }
 
 
 def audit_numeric_grounding(result_data: Dict[str, Any], lookup: IndexLookup) -> Dict[str, Any]:
-    """Verify numerical values in claims appear in cited source text (zero denominator -> None/N/A)."""
+    """Verify numerical values in claims appear in cited source text (zero denominator -> None/N/A).
+
+    Key findings and section notes are audited strictly against their local cited anchors.
+    Macro overview synthesis containers (paper_card/paper_cards/comparison) distinguish numbers
+    verified elsewhere in the cited document corpus (low-severity informational note) from
+    truly ungrounded numbers (medium warning).
+    """
     checked = 0
     grounded = 0
+    synthesis_corpus_verified = 0
     mismatches: List[Dict[str, Any]] = []
     warnings: List[str] = []
 
     claim_keys = ("claim", "finding", "statement", "result", "summary", "metric", "metrics", "value", "quantitative_evidence")
     anchor_holder_keys = ("anchors", "evidence", "sources", "citations", "anchor", "source_anchor", "pdf_page", "page")
+    doc_corpus_cache: Dict[str, str] = {}
+
+    def _get_doc_corpus(did: str) -> str:
+        if did not in doc_corpus_cache:
+            d = lookup.docs.get(did) or {}
+            parts = [lookup.page_text.get((did, pg), "") for pg in range(1, int(d.get("total_pages", 0)) + 1)]
+            parts.extend(lookup.page_tables_eqs.get((did, pg), "") for pg in range(1, int(d.get("total_pages", 0)) + 1))
+            doc_corpus_cache[did] = "\n".join(p for p in parts if p)
+        return doc_corpus_cache[did]
 
     def _walk(obj: Any, path: str) -> None:
-        nonlocal checked, grounded
+        nonlocal checked, grounded, synthesis_corpus_verified
         if isinstance(obj, dict):
             has_claim = any(isinstance(obj.get(k), str) and obj.get(k).strip() for k in claim_keys)
             has_anc = any(k in obj for k in anchor_holder_keys)
@@ -1009,14 +1324,20 @@ def audit_numeric_grounding(result_data: Dict[str, Any], lookup: IndexLookup) ->
                     claim_text = " ".join(str(obj.get(k, "")) for k in claim_keys if isinstance(obj.get(k), str))
                     local_anchors = _extract_anchors_recursive(obj, path)
                     src_chunks: List[str] = []
+                    cited_dids: set[str] = set()
                     for a in local_anchors:
                         did = lookup.resolve_doc_id(a["doc_id"])
                         if not did:
                             continue
+                        cited_dids.add(did)
                         if a["para_idx"] is not None and (did, a["para_idx"]) in lookup.para_map:
-                            src_chunks.append(lookup.para_map[(did, a["para_idx"])]["text"])
-                            if lookup.para_map[(did, a["para_idx"])].get("continues_next") and (did, a["para_idx"] + 1) in lookup.para_map:
+                            prec = lookup.para_map[(did, a["para_idx"])]
+                            src_chunks.append(prec["text"])
+                            if prec.get("continues_next") and (did, a["para_idx"] + 1) in lookup.para_map:
                                 src_chunks.append(lookup.para_map[(did, a["para_idx"] + 1)]["text"])
+                            te_txt = lookup.page_tables_eqs.get((did, prec["pdf_page"]))
+                            if te_txt:
+                                src_chunks.append(te_txt)
                         elif a["pdf_page"] is not None:
                             hi = a.get("pdf_page_end") or a["pdf_page"]
                             for pnum in range(a["pdf_page"], hi + 1):
@@ -1024,12 +1345,17 @@ def audit_numeric_grounding(result_data: Dict[str, Any], lookup: IndexLookup) ->
                                     src_chunks.append(lookup.page_text[(did, pnum)])
                     if src_chunks:
                         src_blob = "\n".join(src_chunks)
+                        is_macro_synthesis = path.startswith(("$.paper_card", "$.paper_cards", "$.comparison", "$.cross_paper_comparison"))
                         for tok in common.extract_numeric_tokens(claim_text):
                             if tok["mantissa"] in ("0", "1", "2", "3") and not tok["is_percent"] and not tok["has_exponent"]:
                                 continue
                             checked += 1
                             if common.number_matches_source(tok, src_blob):
                                 grounded += 1
+                            elif is_macro_synthesis and any(common.number_matches_source(tok, _get_doc_corpus(cd)) for cd in cited_dids):
+                                grounded += 1
+                                synthesis_corpus_verified += 1
+                                warnings.append(f"Synthesis cross-section number at {path}: value '{tok['raw']}' verified in cited document corpus (not in local overview anchor).")
                             else:
                                 mismatches.append({"json_path": path, "number": tok["raw"], "claim_preview": claim_text[:140]})
                                 warnings.append(f"Numeric grounding warning at {path}: value '{tok['raw']}' not found in cited anchor text.")
@@ -1043,6 +1369,7 @@ def audit_numeric_grounding(result_data: Dict[str, Any], lookup: IndexLookup) ->
     return {
         "numbers_checked": checked,
         "numbers_grounded": grounded,
+        "synthesis_corpus_verified": synthesis_corpus_verified,
         "numeric_grounding_rate": round(grounded / checked, 4) if checked > 0 else None,
         "mismatches": mismatches,
         "warnings": warnings,
@@ -1183,18 +1510,20 @@ def audit_scientific_quality(result_data: Dict[str, Any], doc_index: Dict[str, A
     duplicates: List[str] = []
 
     card = result_data.get("paper_card") if isinstance(result_data.get("paper_card"), dict) else {}
+    cards_list = [c for c in (result_data.get("paper_cards") or []) if isinstance(c, dict)] if isinstance(result_data.get("paper_cards"), list) else []
+    dim_sources = ([card] if card else []) + cards_list + [result_data]
     dim_key_map = {
-        "research_question": ("research_question", "research_problem", "problem_statement"),
-        "data_and_materials": ("data_and_materials", "datasets", "data", "materials"),
+        "research_question": ("research_question", "research_problem", "problem_statement", "core_problem"),
+        "data_and_materials": ("data_and_materials", "datasets", "data", "materials", "datasets_and_materials"),
         "method_and_conditions": ("method_and_conditions", "methodology", "methods", "method"),
         "key_findings": ("key_findings_summary", "key_findings", "findings", "main_findings", "results"),
-        "conclusions": ("conclusions", "conclusion"),
-        "limitations_and_boundaries": ("limitations_and_boundaries", "limitations", "validity_boundary"),
+        "conclusions": ("conclusions", "conclusion", "takeaways"),
+        "limitations_and_boundaries": ("limitations_and_boundaries", "limitations", "limitations_and_caveats", "validity_boundary"),
     }
     covered_dims: List[str] = []
     for dim, keys in dim_key_map.items():
         hit = False
-        for src in (card, result_data):
+        for src in dim_sources:
             for k in keys:
                 if k in src and _value_is_substantive(src[k]):
                     hit = True
@@ -1259,7 +1588,7 @@ def audit_scientific_quality(result_data: Dict[str, Any], doc_index: Dict[str, A
     for d in doc_index.get("documents", []):
         if d.get("ocr_pages") and "ocr" not in serialized:
             warnings.append(f"Document '{d['doc_id']}' used OCR on pages {d['ocr_pages']}, but 'ocr' is not disclosed in uncertainty/sources.")
-        if d.get("status") in ("encrypted_pdf", "missing_file", "empty_file", "parse_failed"):
+        if d.get("status") in ("encrypted_pdf", "permission_restricted", "missing_file", "empty_file", "parse_failed"):
             st = str(result_data.get("status", "")).lower()
             if st in ("ok", "success", "completed"):
                 warnings.append(f"Document '{d['doc_id']}' had extraction status '{d['status']}', yet result.json claims status='{st}'!")
@@ -1291,21 +1620,138 @@ def _parse_md_frontmatter(md_text: str) -> Dict[str, str]:
     return out
 
 
+_CANONICAL_CSV_COLUMNS = [
+    "case_id", "status", "title", "authors", "year", "venue", "language",
+    "research_question", "data_and_materials", "method_and_conditions",
+    "key_findings", "conclusions", "limitations_and_boundaries",
+    "unreported_items", "conflicts", "uncertainty",
+]
+
+
+def _load_expected_csv_columns() -> List[str]:
+    cfg = Path(__file__).resolve().parent.parent / "templates" / "paper_card_columns.json"
+    if cfg.exists():
+        try:
+            data = common.load_json(cfg)
+            cols = data.get("columns") if isinstance(data, dict) else None
+            if isinstance(cols, list) and cols:
+                if all(isinstance(c, dict) and c.get("name") for c in cols):
+                    return [str(c["name"]) for c in cols]
+                if all(isinstance(c, str) for c in cols):
+                    return list(cols)
+        except Exception:
+            pass
+    return list(_CANONICAL_CSV_COLUMNS)
+
+
+def _classify_structured_warnings(
+    contract_res: Dict[str, Any],
+    anchor_res: Dict[str, Any],
+    semantic_res: Dict[str, Any],
+    numeric_res: Dict[str, Any],
+    section_res: Dict[str, Any],
+    qual_res: Dict[str, Any],
+    rendered_res: Dict[str, Any],
+) -> Tuple[List[Dict[str, Any]], Dict[str, int]]:
+    """A5: Classify all warnings into high / medium / low with machine-readable code & disposition."""
+    items: List[Dict[str, Any]] = []
+    counts = {"high": 0, "medium": 0, "low": 0}
+
+    def _add(severity: str, code: str, message: str, jpath: str = "$") -> None:
+        counts[severity] += 1
+        disp = "blocking_high_warning" if severity == "high" else ("needs_review" if severity == "medium" else "informational")
+        items.append({"severity": severity, "code": code, "json_path": jpath, "message": message, "disposition": disp})
+
+    def _extract_jpath(msg: str) -> str:
+        m = re.search(r"(\$\.[A-Za-z0-9_\[\]\.]+)", msg)
+        return m.group(1) if m else "$"
+
+    for w in contract_res.get("warnings", []):
+        _add("medium", "contract_warning", w, _extract_jpath(w))
+    for w in anchor_res.get("warnings", []):
+        if "very short" in w:
+            _add("medium", "short_quote", w, _extract_jpath(w))
+        else:
+            _add("low", "anchor_warning", w, _extract_jpath(w))
+    for w in semantic_res.get("warnings", []):
+        if "Unanchored finding" in w:
+            _add("high", "unanchored_finding", w, _extract_jpath(w))
+        elif "Dropped critical atmosphere" in w or "Missing experimental preconditions" in w:
+            _add("high", "missing_condition_regime", w, _extract_jpath(w))
+        else:
+            _add("medium", "semantic_warning", w, _extract_jpath(w))
+    for w in numeric_res.get("warnings", []):
+        if w.startswith("Synthesis cross-section number"):
+            _add("low", "synthesis_cross_section_number", w, _extract_jpath(w))
+        else:
+            _add("medium", "numeric_grounding_mismatch", w, _extract_jpath(w))
+    for w in section_res.get("warnings", []):
+        if "No explicit section_summaries" in w:
+            _add("low", "section_list_absent", w, "$.sections")
+        elif "Section order drift" in w:
+            sev = "high" if (section_res.get("order_fidelity") is not None and section_res["order_fidelity"] < 0.85) else "medium"
+            _add(sev, "section_order_drift", w, "$.sections")
+        else:
+            sev = "high" if (section_res.get("coverage_rate") is not None and section_res["coverage_rate"] < 0.80) else "medium"
+            _add(sev, "missing_core_sections", w, "$.sections")
+    for w in qual_res.get("warnings", []):
+        if "extraction status" in w and "claims status=" in w:
+            _add("high", "status_honesty_conflict", w, "$.status")
+        elif "used OCR on pages" in w and "not disclosed" in w:
+            _add("high", "ocr_undisclosed", w, "$.uncertainty")
+        elif "Label mismatch alert existed" in w:
+            _add("high", "label_mismatch_undisclosed", w, "$.conflicts")
+        elif "Duplicate knowledge point" in w or "Alias collision" in w:
+            _add("medium", "duplicate_kp_term", w, "$.knowledge_points")
+        elif "Core scientific dimensions missing" in w:
+            _add("medium", "missing_core_dimensions", w, "$.paper_card")
+        else:
+            _add("medium", "quality_warning", w, "$")
+    for w in rendered_res.get("warnings", []):
+        if "Draft " in w and "not yet synced" in w:
+            _add("low", "draft_companion_unsynced", w, "$")
+        else:
+            _add("medium", "companion_warning", w, "$")
+    return items, counts
+
+
 def audit_rendered_companions(
     result_data: Dict[str, Any],
     result_sha256: str,
     summary_metrics: Dict[str, Any],
     output_dir: Path,
     verify_rendered: bool,
+    case_plan: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """R4: Verify rendered Markdown/CSV/JSONL are bound to THIS exact result.json and report metrics."""
+    """R4 + A6: Verify rendered Markdown/CSV/JSONL content, columns, row counts, cross-references, and SHA-256."""
     errors: List[str] = []
     warnings: List[str] = []
     checks: Dict[str, Any] = {}
+    companion_sha256: Dict[str, str] = {}
     cid = str(result_data.get("case_id", ""))
 
-    md_path = output_dir / "structured_notes.md"
-    if md_path.exists():
+    req_files = list((case_plan or {}).get("output_contract", {}).get("required_files") or [])
+
+    def _rel_out_path(raw_rf: str) -> str:
+        s = str(raw_rf).replace("\\", "/").strip()
+        if s.startswith("/app/output/"):
+            return s[len("/app/output/"):].lstrip("/")
+        if s.startswith("output/"):
+            return s[len("output/"):].lstrip("/")
+        return s.lstrip("/") if "/" in s and not s.startswith("/") else Path(s).name
+
+    req_rels = [_rel_out_path(f) for f in req_files]
+    md_names = [n for n in req_rels if n.lower().endswith(".md")] or ["structured_notes.md"]
+    if "structured_notes.md" not in md_names and (output_dir / "structured_notes.md").exists():
+        md_names.append("structured_notes.md")
+    csv_names = [n for n in req_rels if n.lower().endswith(".csv")] or ["paper_card.csv"]
+    jsonl_names = [n for n in req_rels if n.lower().endswith(".jsonl")] or ["knowledge_points.jsonl"]
+
+    for md_name in md_names:
+        md_path = output_dir / md_name
+        if not md_path.exists():
+            continue
+        companion_sha256[md_name] = common.sha256_file(md_path)
         md_txt = md_path.read_text(encoding="utf-8", errors="replace")
         fm = _parse_md_frontmatter(md_txt)
         md_ok = True
@@ -1326,44 +1772,111 @@ def audit_rendered_companions(
                 md_ok = False
                 reasons.append(f"frontmatter quote_verified_rate='{fm.get('quote_verified_rate')}' != report '{exp_q}'")
             if not md_ok:
-                errors.append(f"Rendered structured_notes.md binding mismatch: {'; '.join(reasons)}. Re-run render_notes.py --report.")
+                errors.append(f"Rendered {md_name} binding mismatch: {'; '.join(reasons)}. Re-run render_notes.py --report.")
         elif not md_ok:
-            warnings.append(f"Draft structured_notes.md not yet synced to latest verified report ({'; '.join(reasons)}).")
-        checks["structured_notes.md"] = {"ok": md_ok, "reasons": reasons}
+            warnings.append(f"Draft {md_name} not yet synced to latest verified report ({'; '.join(reasons)}).")
+        checks[md_name] = {"ok": md_ok, "reasons": reasons, "sha256": companion_sha256[md_name]}
 
-    csv_path = output_dir / "paper_card.csv"
-    if csv_path.exists():
+    # A6: Strict CSV column schema, multi-paper row coverage, and case_id check
+    expected_csv_cols = _load_expected_csv_columns()
+    multi_cards = result_data.get("paper_cards") if isinstance(result_data.get("paper_cards"), list) else []
+    expected_min_rows = len([c for c in multi_cards if isinstance(c, dict)]) if len(multi_cards) >= 2 else 1
+
+    for csv_name in csv_names:
+        csv_path = output_dir / csv_name
+        if not csv_path.exists():
+            continue
+        companion_sha256[csv_name] = common.sha256_file(csv_path)
         try:
             with csv_path.open("r", encoding="utf-8-sig", newline="") as f:
-                rows = list(csv.DictReader(f))
-            csv_ok = len(rows) >= 1 and "case_id" in (rows[0].keys() if rows else []) and rows[0].get("case_id") == cid
+                reader = csv.DictReader(f)
+                fieldnames = list(reader.fieldnames or [])
+                rows = list(reader)
+            csv_reasons: List[str] = []
+            missing_cols = [c for c in expected_csv_cols if c not in fieldnames]
+            if missing_cols:
+                csv_reasons.append(f"missing required columns: {missing_cols}")
+            if len(rows) < expected_min_rows:
+                csv_reasons.append(f"row count {len(rows)} < expected papers {expected_min_rows}")
+            for r_i, r in enumerate(rows):
+                if r.get("case_id") != cid:
+                    csv_reasons.append(f"row[{r_i}].case_id='{r.get('case_id')}' != '{cid}'")
+                if not str(r.get("title") or "").strip():
+                    csv_reasons.append(f"row[{r_i}].title is empty")
+            csv_ok = len(csv_reasons) == 0
             if not csv_ok:
-                (errors if verify_rendered else warnings).append(f"paper_card.csv invalid or case_id mismatch (rows={len(rows)}).")
-            checks["paper_card.csv"] = {"ok": csv_ok, "rows": len(rows)}
+                (errors if verify_rendered else warnings).append(f"{csv_name} companion audit failed: {'; '.join(csv_reasons)}.")
+            checks[csv_name] = {"ok": csv_ok, "rows": len(rows), "columns": len(fieldnames), "reasons": csv_reasons, "sha256": companion_sha256[csv_name]}
         except Exception as exc:
-            (errors if verify_rendered else warnings).append(f"paper_card.csv parse error: {exc}")
-            checks["paper_card.csv"] = {"ok": False, "error": str(exc)}
+            (errors if verify_rendered else warnings).append(f"{csv_name} parse error: {exc}")
+            checks[csv_name] = {"ok": False, "error": str(exc), "sha256": companion_sha256[csv_name]}
 
-    jsonl_path = output_dir / "knowledge_points.jsonl"
-    if jsonl_path.exists():
+    # A6: Strict JSONL schema, deduplication, and cross-reference back to result.json (rejects orphan records!)
+    valid_kp_ids: set[str] = set()
+    for kp_key in ("knowledge_points", "glossary", "concepts"):
+        if isinstance(result_data.get(kp_key), list):
+            for idx_k, kp in enumerate(result_data[kp_key], start=1):
+                if isinstance(kp, dict):
+                    valid_kp_ids.add(str(kp.get("id") or kp.get("kp_id") or f"KP{idx_k}"))
+    valid_finding_ids: set[str] = set()
+    for f_key in ("key_findings", "findings", "claims"):
+        if isinstance(result_data.get(f_key), list):
+            for idx_f, f in enumerate(result_data[f_key], start=1):
+                if isinstance(f, dict):
+                    valid_finding_ids.add(str(f.get("id") or f.get("finding_id") or f"F{idx_f}"))
+
+    for jsonl_name in jsonl_names:
+        jsonl_path = output_dir / jsonl_name
+        if not jsonl_path.exists():
+            continue
+        companion_sha256[jsonl_name] = common.sha256_file(jsonl_path)
         bad_lines = 0
         line_cnt = 0
-        for ln in jsonl_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        seen_rec_keys: set[Tuple[str, str]] = set()
+        jsonl_reasons: List[str] = []
+        for lno, ln in enumerate(jsonl_path.read_text(encoding="utf-8", errors="replace").splitlines(), start=1):
             if not ln.strip():
                 continue
             line_cnt += 1
             try:
                 rec = json.loads(ln)
-                if not isinstance(rec, dict) or rec.get("case_id") != cid:
+                if not isinstance(rec, dict):
                     bad_lines += 1
-            except Exception:
+                    jsonl_reasons.append(f"line {lno}: not a JSON object")
+                    continue
+                if rec.get("case_id") != cid:
+                    bad_lines += 1
+                    jsonl_reasons.append(f"line {lno}: case_id='{rec.get('case_id')}' != '{cid}'")
+                    continue
+                rtype = str(rec.get("record_type") or "")
+                rid = str(rec.get("id") or "").strip()
+                if rtype not in ("knowledge_point", "finding") or not rid or not str(rec.get("statement") or "").strip():
+                    bad_lines += 1
+                    jsonl_reasons.append(f"line {lno}: missing required fields (record_type/id/statement)")
+                    continue
+                if (rtype, rid) in seen_rec_keys:
+                    bad_lines += 1
+                    jsonl_reasons.append(f"line {lno}: duplicate ({rtype}, {rid})")
+                    continue
+                seen_rec_keys.add((rtype, rid))
+                # Cross-reference against main result.json (reject orphan records!)
+                if rtype == "knowledge_point" and rid not in valid_kp_ids:
+                    bad_lines += 1
+                    jsonl_reasons.append(f"line {lno}: orphan knowledge_point id='{rid}' not found in result.json")
+                elif rtype == "finding" and rid not in valid_finding_ids:
+                    bad_lines += 1
+                    jsonl_reasons.append(f"line {lno}: orphan finding id='{rid}' not found in result.json")
+            except Exception as exc:
                 bad_lines += 1
+                jsonl_reasons.append(f"line {lno}: invalid JSON ({exc})")
         j_ok = bad_lines == 0
         if not j_ok:
-            (errors if verify_rendered else warnings).append(f"knowledge_points.jsonl has {bad_lines}/{line_cnt} invalid or mismatched lines.")
-        checks["knowledge_points.jsonl"] = {"ok": j_ok, "records": line_cnt, "bad_lines": bad_lines}
+            (errors if verify_rendered else warnings).append(
+                f"{jsonl_name} companion audit failed ({bad_lines}/{line_cnt} bad lines): {'; '.join(jsonl_reasons[:5])}."
+            )
+        checks[jsonl_name] = {"ok": j_ok, "records": line_cnt, "bad_lines": bad_lines, "reasons": jsonl_reasons[:8], "sha256": companion_sha256[jsonl_name]}
 
-    return {"checks": checks, "errors": errors, "warnings": warnings}
+    return {"checks": checks, "companion_sha256": companion_sha256, "errors": errors, "warnings": warnings}
 
 
 def _fmt_rate(val: Optional[float]) -> str:
@@ -1377,7 +1890,8 @@ def main() -> int:
     parser.add_argument("--plan", default="/app/work/case_plan.json", help="Path to case_plan.json")
     parser.add_argument("--output-dir", default="/app/output", help="Output directory")
     parser.add_argument("--report", default="/app/work/verification_report.json", help="Where to save verification_report.json")
-    parser.add_argument("--strict", action="store_true", help="Exit nonzero if errors exist or anchor/quote rates < 0.95")
+    parser.add_argument("--strict", action="store_true", help="Exit nonzero if errors or high-severity warnings exist, or anchor/quote rates < 0.95")
+    parser.add_argument("--allow-high-warnings", action="store_true", help="Debug only: do not fail --strict on high-severity warnings")
     parser.add_argument("--verify-rendered", action="store_true", help="Strictly enforce companion Markdown/CSV/JSONL binding to current result_sha256 & metrics")
     args = parser.parse_args()
 
@@ -1407,7 +1921,7 @@ def main() -> int:
 
     contract_res = audit_contract(result_data, case_plan, output_dir)
     anchor_res = audit_anchors_and_quotes(result_data, lookup)
-    semantic_res = audit_finding_semantics(result_data, lookup, strict=args.strict)
+    semantic_res = audit_finding_semantics(result_data, lookup, strict=args.strict, case_plan=case_plan)
     numeric_res = audit_numeric_grounding(result_data, lookup)
     section_res = audit_section_alignment(result_data, lookup)
     qual_res = audit_scientific_quality(result_data, doc_index)
@@ -1426,7 +1940,7 @@ def main() -> int:
         "core_dimensions_covered": f"{qual_res['core_dimensions_covered']}/{qual_res['core_dimensions_total']}",
         "precondition_binding_rate": qual_res["precondition_binding_rate"],
     }
-    rendered_res = audit_rendered_companions(result_data, result_sha256, summary_metrics, output_dir, verify_rendered=args.verify_rendered)
+    rendered_res = audit_rendered_companions(result_data, result_sha256, summary_metrics, output_dir, verify_rendered=args.verify_rendered, case_plan=case_plan)
 
     all_errors = contract_res["errors"] + anchor_res["errors"] + semantic_res["errors"] + rendered_res["errors"]
     all_warnings = (
@@ -1438,10 +1952,16 @@ def main() -> int:
         + qual_res["warnings"]
         + rendered_res["warnings"]
     )
+    structured_warnings, warn_by_sev = _classify_structured_warnings(
+        contract_res, anchor_res, semantic_res, numeric_res, section_res, qual_res, rendered_res,
+    )
     summary_metrics["error_count"] = len(all_errors)
     summary_metrics["warning_count"] = len(all_warnings)
+    summary_metrics["warning_counts_by_severity"] = warn_by_sev
 
     passed = len(all_errors) == 0
+    if args.strict and not args.allow_high_warnings and warn_by_sev["high"] > 0:
+        passed = False
     if args.strict and anchor_res["total_anchors"] > 0:
         if anchor_res["anchor_valid_rate"] < 0.95:
             passed = False
@@ -1449,12 +1969,14 @@ def main() -> int:
             passed = False
 
     report = {
-        "schema_version": "verification-report/v3",
+        "schema_version": "verification-report/v4",
         "case_id": result_data.get("case_id"),
         "result_sha256": result_sha256,
         "passed": passed,
         "result_path": str(result_path.resolve()),
         "summary_metrics": summary_metrics,
+        "warning_counts_by_severity": warn_by_sev,
+        "structured_warnings": structured_warnings,
         "contract_audit": contract_res,
         "anchor_audit": anchor_res,
         "semantic_audit": semantic_res,
@@ -1465,13 +1987,14 @@ def main() -> int:
     }
     common.save_json(report_path, report)
 
-    print(f"[verify_notes v3] passed={passed} | sha256={result_sha256[:12]} | report -> {report_path}")
+    print(f"[verify_notes v4] passed={passed} | sha256={result_sha256[:12]} | report -> {report_path}")
     print(
         f"  contract_ok={summary_metrics['contract_ok']} | semantic_ok={summary_metrics['semantic_audit_passed']} "
         f"| anchors={anchor_res['valid_anchors']}/{summary_metrics['total_anchors']} ({_fmt_rate(summary_metrics['anchor_valid_rate'])}) "
         f"| quote_text_hits={anchor_res['verified_quotes']}/{summary_metrics['total_quotes']} ({_fmt_rate(summary_metrics['quote_verified_rate'])}) "
         f"| numbers={numeric_res['numbers_grounded']}/{summary_metrics['numbers_checked']} ({_fmt_rate(summary_metrics['numeric_grounding_rate'])}) "
         f"| dims={summary_metrics['core_dimensions_covered']} | precond_bound={summary_metrics['precondition_binding_rate']}"
+        f" | warnings(H/M/L)={warn_by_sev['high']}/{warn_by_sev['medium']}/{warn_by_sev['low']}"
     )
     if summary_metrics["section_coverage_rate"] is not None:
         print(f"  sections: coverage={_fmt_rate(summary_metrics['section_coverage_rate'])} | order_fidelity={_fmt_rate(summary_metrics['section_order_fidelity'])}")
@@ -1479,6 +2002,11 @@ def main() -> int:
         print(f"  HARD ERRORS ({len(all_errors)}) — FIX THESE:")
         for e in all_errors[:25]:
             print(f"    [ERR] {e}")
+    high_warns = [w for w in structured_warnings if w["severity"] == "high"]
+    if high_warns:
+        print(f"  HIGH-SEVERITY WARNINGS ({len(high_warns)}) — BLOCKING RELEASE GATE:")
+        for hw in high_warns[:15]:
+            print(f"    [HIGH/{hw['code']}] {hw['message']}")
     if all_warnings:
         print(f"  QUALITY WARNINGS ({len(all_warnings)}) — REVIEW:")
         for w in all_warnings[:20]:

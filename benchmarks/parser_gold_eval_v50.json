@@ -1,0 +1,55 @@
+{
+  "skill_version": "5.0.0",
+  "papers": {
+    "attention_tables_math.pdf": {
+      "doc_label": "Attention Is All You Need (arXiv:1706.03762, 15p)",
+      "backend": "pymupdf",
+      "extracted_core_sections_count": 24,
+      "gold_sections_total": 24,
+      "section_recall": 1.0,
+      "section_false_negatives": [],
+      "forbidden_false_positives": [],
+      "duplicate_false_headings": [],
+      "table_cells_total": 11,
+      "table_cells_hit": 11,
+      "table_cell_recall": 1.0,
+      "table_cell_misses": []
+    },
+    "resnet_2col_ieee.pdf": {
+      "doc_label": "Deep Residual Learning for Image Recognition (arXiv:1512.03385, 12p 2-col IEEE)",
+      "backend": "pymupdf",
+      "extracted_core_sections_count": 15,
+      "gold_sections_total": 12,
+      "section_recall": 1.0,
+      "section_false_negatives": [],
+      "forbidden_false_positives": [],
+      "duplicate_false_headings": [],
+      "table_cells_total": 9,
+      "table_cells_hit": 9,
+      "table_cell_recall": 1.0,
+      "table_cell_misses": []
+    },
+    "physics_dense_math.pdf": {
+      "doc_label": "Scaling Laws for Neural Language Models (arXiv:2001.08361, 30p)",
+      "backend": "pymupdf",
+      "extracted_core_sections_count": 47,
+      "gold_sections_total": 8,
+      "section_recall": 1.0,
+      "section_false_negatives": [],
+      "forbidden_false_positives": [],
+      "duplicate_false_headings": [],
+      "table_cells_total": 9,
+      "table_cells_hit": 9,
+      "table_cell_recall": 1.0,
+      "table_cell_misses": []
+    }
+  },
+  "aggregate": {
+    "section_recall": 1.0,
+    "section_false_negatives_total": 0,
+    "section_false_positives_checked": 0,
+    "table_cell_recall": 1.0,
+    "table_cells_hit": 29,
+    "table_cells_total": 29
+  }
+}

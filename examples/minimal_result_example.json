@@ -111,6 +111,16 @@
           "verbatim_quote": "At 15 wt% loading (SC-15), k_eff drops to 14.2 ± 0.6 mW/(m·K) while compressive modulus increases 4.4-fold from 42 ± 5 kPa to 185 ± 11 kPa."
         },
         {
+          "anchor": "[minimal_paper_excerpt] p.1 §S3 ¶11 (Tab.1)",
+          "doc_id": "minimal_paper_excerpt",
+          "pdf_page": 1,
+          "printed_page": null,
+          "sec_id": "S3",
+          "para_idx": 11,
+          "element_ref": "Tab.1",
+          "verbatim_quote": "Table 1: Measured effective thermal conductivity (k_eff) and compressive modulus across cellulose loadings at 298 K, 0.10 atm, dry N2 (n = 40 total; 10 per group)."
+        },
+        {
           "anchor": "[minimal_paper_excerpt] p.1 §S_Abstract ¶4",
           "doc_id": "minimal_paper_excerpt",
           "pdf_page": 1,
@@ -355,6 +365,16 @@
           "para_idx": 12,
           "element_ref": "Tab.1",
           "verbatim_quote": "At 15 wt% loading (SC-15), k_eff drops to 14.2 ± 0.6 mW/(m·K) while compressive modulus increases 4.4-fold from 42 ± 5 kPa to 185 ± 11 kPa."
+        },
+        {
+          "anchor": "[minimal_paper_excerpt] p.1 §S3 ¶11 (Tab.1)",
+          "doc_id": "minimal_paper_excerpt",
+          "pdf_page": 1,
+          "printed_page": null,
+          "sec_id": "S3",
+          "para_idx": 11,
+          "element_ref": "Tab.1",
+          "verbatim_quote": "Table 1: Measured effective thermal conductivity (k_eff) and compressive modulus across cellulose loadings at 298 K, 0.10 atm, dry N2 (n = 40 total; 10 per group)."
         }
       ]
     },

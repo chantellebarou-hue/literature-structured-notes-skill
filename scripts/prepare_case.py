@@ -114,7 +114,12 @@ def _extract_primary_schema_obj(raw_contract: Any) -> Optional[Dict[str, Any]]:
     return None
 
 
-def write_contract_artifacts(plan: Dict[str, Any], work_dir: Path, emit_skeleton: bool = False) -> Tuple[Path, Optional[Path]]:
+def write_contract_artifacts(
+    plan: Dict[str, Any],
+    work_dir: Path,
+    emit_skeleton: bool = False,
+    doc_index: Optional[Dict[str, Any]] = None,
+) -> Tuple[Path, Optional[Path]]:
     """Generate contract_checklist.md (and optional draft_skeleton.json only when explicitly requested)."""
     case_id = plan.get("case_id", "unknown_case")
     contract = plan.get("output_contract", {})
@@ -153,6 +158,67 @@ def write_contract_artifacts(plan: Dict[str, Any], work_dir: Path, emit_skeleton
         for w in plan["warnings"]:
             md.append(f"- {w}")
 
+    # Compact Schema & Anchor Quick-Card (eliminates any need to read templates/*, examples/*, or scripts/*.py!)
+    md.extend([
+        "",
+        "## Exact Anchor & Default Field Quick-Card (DO NOT inspect `templates/*`, `examples/*`, `references/*`, or `scripts/*.py`!)",
+        "- **Anchor object:** `{\"anchor\": \"[doc_id] p.X §S ¶P\", \"doc_id\": \"...\", \"pdf_page\": X, \"sec_id\": \"S...\", \"para_idx\": P, \"verbatim_quote\": \"exact source-language span\"}` (omit `para_idx` only when quoting a whole reconstructed table row on `pdf_page`).",
+        "- **`paper_card` (or `paper_cards[]` for multi-paper):** `title, authors, year, venue, research_question, data_and_materials, method_and_conditions, key_findings_summary, conclusions, limitations_and_boundaries` (each dimension: `{\"summary\": \"...\", \"epistemic_status\": \"reported|inferred_from_source|not_reported|cannot_determine|conflicting\", \"verification_mode\": \"machine_verified|source_grounded_interpretive|needs_human_review\", \"anchors\": [...]}`).",
+        "- **`sections[]`:** `doc_id, sec_id, heading, level, page_start, page_end, purpose, summary, method_conditions, key_points, transition_to_next, anchors` — match the Core Sections list in `reading_packet*.md` in exact native order.",
+        "- **`key_findings[]`:** `id, finding, quantitative_evidence, preconditions (non-empty list!), validity_boundary, epistemic_status, verification_mode, anchors`.",
+        "- **`knowledge_points[]`:** `id, canonical_name (unique!), aliases, category, definition, units_or_domain, verification_mode, anchors`.",
+        "- **No extra index probing needed:** Every anchor & verbatim span is already inline in `reading_packet*.md` as `[doc_id] p.X §S ¶P`. (If querying `doc_index.json` via Python, schema is `d['documents'][i]['paragraphs'][j]` with keys `pdf_page, sec_id, para_idx, anchor, text`.)",
+        "- **Size & Turn Guardrail:** Keep `result.json` concise & high-density (**20–45 KB** for 1 paper, ≤ 65 KB for multi-paper) — NEVER write > 10 sections in one `write_file` call (prevents 16,384-token truncation); NEVER spend extra turns re-reading rendered Markdown after `finalize_notes.py` returns `rc=0`!",
+    ])
+    # v5.0 Auto Chunk Plan when total core sections > 12 (eliminates 16k output truncations by construction!)
+    if doc_index and not strict:
+        all_core_secs: List[Tuple[str, str]] = []
+        for d in doc_index.get("documents", []):
+            did = d.get("doc_id", "doc")
+            for s in d.get("sections", []):
+                sid = s.get("sec_id", "")
+                hd = s.get("heading", "").lower()
+                if sid != "S0" and not re.match(r"^(?:\d+\.?\s*)?(?:references|bibliography|acknowledg|参考文献|致谢)", hd):
+                    all_core_secs.append((did, sid))
+        if len(all_core_secs) > 12:
+            chunk_size = 10
+            sec_chunks: List[str] = []
+            md.extend([
+                "",
+                f"### AUTO CHUNK WRITE PLAN ({len(all_core_secs)} core sections detected — MANDATORY to prevent 16k truncation!)",
+                "- Write compact chunk files (≤ 10 sections / ≤ 15 KB per `write_file`) and merge cleanly in 1 command via `merge_chunks.py`:",
+                "  1. `/app/work/chunk_meta.json`: `case_id, status, status_reason, executive_summary, paper_card(s), comparison, unreported_items, conflicts, sources, uncertainty, change_records`",
+            ])
+            c_idx = 1
+            for start in range(0, len(all_core_secs), chunk_size):
+                batch = all_core_secs[start:start + chunk_size]
+                cname = f"/app/work/chunk_sec_{c_idx}.json"
+                sec_chunks.append(cname)
+                first_s = f"{batch[0][0]}:{batch[0][1]}"
+                last_s = f"{batch[-1][0]}:{batch[-1][1]}"
+                md.append(f"  {c_idx + 1}. `{cname}`: `{{\"sections\": [...]}}` covering `{len(batch)}` sections (`{first_s}` → `{last_s}`)")
+                c_idx += 1
+            md.append(f"  {c_idx + 1}. `/app/work/chunk_findings.json`: `{{\"key_findings\": [...], \"knowledge_points\": [...]}}`")
+            all_c = " ".join(["/app/work/chunk_meta.json"] + sec_chunks + ["/app/work/chunk_findings.json"])
+            md.append(f"- **Merge in 1 call:** `python3 \"$SKILL_DIR/scripts/merge_chunks.py\" --inputs {all_c} --out /app/output/result.json`")
+    if not strict:
+        md.extend([
+            "",
+            "### Minimal Valid Top-Level Shape (`result.json` — Open Contract)",
+            "```json",
+            f'{{"case_id": "{case_id}", "status": "completed", "status_reason": "...", "executive_summary": "...",',
+            ' "paper_card": {"title": "...", "authors": [...], "year": "...", "venue": "...",',
+            '   "research_question": {"summary": "...", "epistemic_status": "reported", "verification_mode": "machine_verified", "anchors": [...]},',
+            '   "data_and_materials": {...}, "method_and_conditions": {...}, "key_findings_summary": {...}, "conclusions": {...}, "limitations_and_boundaries": {...}},',
+            ' "sections": [{"doc_id": "...", "sec_id": "S1", "heading": "...", "level": 1, "page_start": 1, "page_end": 2, "purpose": "...", "summary": "...", "key_points": [...], "anchors": [...]}],',
+            ' "key_findings": [{"id": "F1", "finding": "...", "quantitative_evidence": "...", "preconditions": ["..."], "validity_boundary": "...", "epistemic_status": "reported", "verification_mode": "machine_verified", "anchors": [...]}],',
+            ' "knowledge_points": [{"id": "KP1", "canonical_name": "...", "aliases": [...], "category": "method", "definition": "...", "verification_mode": "machine_verified", "anchors": [...]}],',
+            ' "unreported_items": [{"item": "...", "epistemic_status": "not_reported", "searched_probes": [...], "impact_note": "..."}],',
+            ' "conflicts": [], "sources": [{"doc_id": "...", "pdf_page": 1}], "uncertainty": [], "change_records": []}',
+            "```",
+            "*(For multi-paper packs, replace `paper_card` with `paper_cards: [...]` — 1 entry per paper — and optionally include `comparison`.)*",
+        ])
+
     checklist_path = work_dir / "contract_checklist.md"
     checklist_path.write_text("\n".join(md) + "\n", encoding="utf-8")
 
@@ -187,7 +253,7 @@ def build_reading_packets(
     doc_index: Dict[str, Any],
     work_dir: Path,
     single_packet_limit: int = 36000,
-    part_char_budget: int = 26000,
+    part_char_budget: int = 14500,
 ) -> List[Path]:
     """Assemble compact, anchor-tagged reading packet(s) covering body sections + tables + signals."""
     docs = doc_index.get("documents", [])
@@ -220,6 +286,13 @@ def build_reading_packets(
                 f"  - **UNREAD / BUDGET-SKIPPED PAGES:** unread={d.get('unread_pages', [])}, ocr_skipped={d.get('ocr_skipped_due_to_budget', [])} "
                 f"-> MUST set status=`partial` and disclose exact unread pages in `uncertainty`!"
             )
+        if d.get("figure_formula_gaps"):
+            header_lines.append("  - **FIGURE/FORMULA EXTRACTION GAPS (disclose in `uncertainty`; never estimate curve-only numbers as exact!):**")
+            for gap in d["figure_formula_gaps"][:6]:
+                header_lines.append(f"    - {gap}")
+        preview_imgs = [p["preview_image"] for p in d.get("pages", []) if p.get("preview_image")]
+        if preview_imgs:
+            header_lines.append(f"  - **RENDERED PAGE PREVIEWS (for visual/OCR inspection):** {', '.join(preview_imgs[:6])}")
         if d.get("page_warnings"):
             for pw in d["page_warnings"][:8]:
                 header_lines.append(f"  - Page {pw['pdf_page']} warning: {'; '.join(pw['warnings'])}")
@@ -228,7 +301,13 @@ def build_reading_packets(
     header_lines.extend(["", "## 1. Native Section Skeleton & Elements Catalog"])
     for d in docs:
         header_lines.append(f"### Document `[{d['doc_id']}]`: {d.get('detected_title', d['source_name'])}")
-        header_lines.append("**Sections (preserve this exact native order):**")
+        core_sec_ids = [
+            s["sec_id"] for s in d.get("sections", [])
+            if s["sec_id"] != "S0"
+            and not re.match(r"^(?:\d+\.?\s*)?(?:references|bibliography|acknowledg|参考文献|致谢)", s["heading"].lower())
+        ]
+        header_lines.append(f"**Core Sections Checked for Coverage ({len(core_sec_ids)} — excludes S0, Acknowledgements, References):** `{', '.join(core_sec_ids)}`")
+        header_lines.append("**All Detected Sections (preserve native order):**")
         for s in d.get("sections", []):
             ref_tag = " *(reference list — excluded from main packet; query via query_index.py if needed)*" if _is_reference_section(s) else ""
             header_lines.append(f"- `{s['sec_id']}` (L{s['level']}, p.{s['page_start']}-{s['page_end']}, {s['char_count']} chars): **{s['heading']}**{ref_tag}")
@@ -264,10 +343,11 @@ def build_reading_packets(
                 tq = t.get("table_quality", "ok")
                 q_badge = ""
                 if tq == "reconstructed_multilevel_verify_raw":
-                    q_badge = " **[MULTI-LEVEL / SPANNED CELLS — VERIFY RAW PAGE BEFORE CITING]**"
+                    q_badge = " *(note: contains merged/spanned body cell marked `[spans cols ...]`; otherwise intact)*"
                 elif tq == "degraded_verify_raw_page":
                     q_badge = " **[DEGRADED TABLE — VERIFY RAW PAGE; RAW VISUAL ROWS BELOW]**"
-                header_lines.append(f"  - **{t['anchor']}** ({t.get('row_count', '?')}x{t.get('col_count', '?')}, quality=`{tq}`){q_badge}:")
+                cap_txt = f" — {t['caption'][:140]}" if t.get("caption") else ""
+                header_lines.append(f"  - **{t['anchor']}** ({t.get('row_count', '?')}x{t.get('col_count', '?')}, quality=`{tq}`){q_badge}{cap_txt}:")
                 if tq == "degraded_verify_raw_page" or not t.get("markdown"):
                     for vl in (t.get("visual_lines") or [])[:30]:
                         header_lines.append(f"    - `{vl}`")
@@ -393,13 +473,20 @@ def build_reading_packets(
                 unread_summary.append(f"`[{d['doc_id']}]` unread_pages={d.get('unread_pages', [])}, ocr_skipped={d.get('ocr_skipped_due_to_budget', [])}")
         if unread_summary:
             idx_lines.append("- **UNREAD PAGES NOTICE:** " + "; ".join(unread_summary))
+        if len(parts) > 6:
+            idx_lines.append(
+                f"- **ULTRA-LONG PAPER BUDGET TIP ({len(parts)} parts):** Read Abstract / Intro / Methods / Results / Conclusion parts first; "
+                "use `query_index.py --search` or `--section` for dense appendices instead of reading every appendix part sequentially; "
+                "write `/app/output/result.json` and run `finalize_notes.py` well before Turn 38!"
+            )
         for i, (lbls, txts) in enumerate(parts, start=1):
             pp = work_dir / f"reading_packet_part{i}.md"
             part_hdr = f"# Reading Packet Part {i}/{len(parts)} — `{plan.get('case_id', 'unknown_case')}`\n\n"
             content = part_hdr + "\n".join(txts)
             pp.write_text(content, encoding="utf-8")
             written.append(pp)
-            idx_lines.append(f"- **Part {i}/{len(parts)} (`{pp.name}`, {len(content):,} chars actual):** {', '.join(lbls[:8])}")
+            # Never truncate section listing per part! Show full range and all section IDs so no section looks missing.
+            idx_lines.append(f"- **Part {i}/{len(parts)} (`{pp.name}`, {len(content):,} chars, {len(lbls)} sections):** {', '.join(lbls)}")
         idx_path = work_dir / "reading_packet_index.md"
         idx_path.write_text("\n".join(idx_lines) + "\n", encoding="utf-8")
         written.insert(0, idx_path)
@@ -414,13 +501,23 @@ def main() -> int:
     parser.add_argument("--case-json", default=None, help="Optional explicit case.json path")
     parser.add_argument("--task-md", default=None, help="Optional explicit task.md path")
     parser.add_argument("--files", nargs="*", default=None, help="Optional explicit source file paths")
-    parser.add_argument("--ocr", choices=["auto", "always", "never"], default="auto", help="OCR policy")
-    parser.add_argument("--single-packet-limit", type=int, default=36000, help="Max body chars for single reading_packet.md")
-    parser.add_argument("--part-char-budget", type=int, default=26000, help="Target char budget per reading packet part")
-    parser.add_argument("--time-budget-s", type=float, default=240.0, help="Wall-clock preprocessing budget passed to parse_and_index.py")
-    parser.add_argument("--ocr-reserve-s", type=float, default=60.0, help="Stop new OCR pages when remaining preprocessing time <= reserve")
+    parser.add_argument("--config", default=None, help="Optional reusable parser config JSON (e.g. templates/parser_config.default.json)")
+    parser.add_argument("--ocr", choices=["auto", "always", "never"], default=None, help="OCR policy")
+    parser.add_argument("--single-packet-limit", type=int, default=None, help="Max body chars for single reading_packet.md")
+    parser.add_argument("--part-char-budget", type=int, default=None, help="Target char budget per reading packet part (fits 1 read_file call with line prefixes)")
+    parser.add_argument("--time-budget-s", type=float, default=None, help="Wall-clock preprocessing budget passed to parse_and_index.py")
+    parser.add_argument("--ocr-reserve-s", type=float, default=None, help="Stop new OCR pages when remaining preprocessing time <= reserve")
     parser.add_argument("--emit-skeleton", action="store_true", help="Optionally emit empty draft_skeleton.json (disabled by default to avoid empty placeholder leakage)")
     args = parser.parse_args()
+
+    cfg: Dict[str, Any] = {}
+    if args.config and Path(args.config).exists():
+        cfg = common.load_json(Path(args.config))
+    ocr_mode = args.ocr if args.ocr is not None else str(cfg.get("ocr_mode", "auto"))
+    single_packet_limit = args.single_packet_limit if args.single_packet_limit is not None else int(cfg.get("single_packet_limit", 36000))
+    part_char_budget = args.part_char_budget if args.part_char_budget is not None else int(cfg.get("part_char_budget", 14500))
+    time_budget_s = args.time_budget_s if args.time_budget_s is not None else float(cfg.get("time_budget_s", 240.0))
+    ocr_reserve_s = args.ocr_reserve_s if args.ocr_reserve_s is not None else float(cfg.get("ocr_reserve_s", 60.0))
 
     work_dir = Path(args.work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -431,7 +528,7 @@ def main() -> int:
         ic_cmd += ["--case-json", args.case_json]
     if args.task_md:
         ic_cmd += ["--task-md", args.task_md]
-    p1 = subprocess.run(ic_cmd, capture_output=True, text=True, timeout=60, check=False)
+    p1 = subprocess.run(ic_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=common.subprocess_utf8_env(), timeout=60, check=False)
     if p1.returncode != 0:
         print(p1.stdout, file=sys.stderr)
         print(p1.stderr, file=sys.stderr)
@@ -441,14 +538,16 @@ def main() -> int:
     pi_cmd = [
         sys.executable, str(SCRIPTS_DIR / "parse_and_index.py"),
         "--input-dir", args.input_dir, "--work-dir", str(work_dir),
-        "--ocr", args.ocr,
-        "--time-budget-s", str(args.time_budget_s),
-        "--ocr-reserve-s", str(args.ocr_reserve_s),
+        "--ocr", ocr_mode,
+        "--time-budget-s", str(time_budget_s),
+        "--ocr-reserve-s", str(ocr_reserve_s),
     ]
+    if args.config:
+        pi_cmd += ["--config", args.config]
     if args.files:
         pi_cmd += ["--files"] + list(args.files)
-    sub_timeout = int(max(90.0, args.time_budget_s + 45.0)) if args.time_budget_s > 0 else 600
-    p2 = subprocess.run(pi_cmd, capture_output=True, text=True, timeout=sub_timeout, check=False)
+    sub_timeout = int(max(90.0, time_budget_s + 45.0)) if time_budget_s > 0 else 600
+    p2 = subprocess.run(pi_cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", env=common.subprocess_utf8_env(), timeout=sub_timeout, check=False)
     if p2.returncode != 0:
         print(p2.stdout, file=sys.stderr)
         print(p2.stderr, file=sys.stderr)
@@ -457,11 +556,11 @@ def main() -> int:
     plan = common.load_json(work_dir / "case_plan.json")
     doc_index = common.load_json(work_dir / "doc_index.json")
 
-    checklist_path, skeleton_path = write_contract_artifacts(plan, work_dir, emit_skeleton=args.emit_skeleton)
+    checklist_path, skeleton_path = write_contract_artifacts(plan, work_dir, emit_skeleton=args.emit_skeleton, doc_index=doc_index)
     packet_paths = build_reading_packets(
         plan, doc_index, work_dir,
-        single_packet_limit=args.single_packet_limit,
-        part_char_budget=args.part_char_budget,
+        single_packet_limit=single_packet_limit,
+        part_char_budget=part_char_budget,
     )
 
     # Compact, high-signal terminal summary (minimizes model turns & context waste)

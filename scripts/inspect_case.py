@@ -241,6 +241,8 @@ def inventory_input_files(
         for p in sorted(input_dir.rglob("*")):
             if not p.is_file():
                 continue
+            if any(part.startswith(".") or part == "__pycache__" for part in p.relative_to(input_dir).parts):
+                continue
             rel = p.relative_to(input_dir).as_posix()
             ext = p.suffix.lower()
             is_manifest = case_json is not None and p.resolve() == case_json.resolve()

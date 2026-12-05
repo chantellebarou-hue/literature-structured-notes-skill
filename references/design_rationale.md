@@ -1,4 +1,4 @@
-# Design Rationale, Capability Boundaries & Evaluation Methodology (v3.0)
+# Design Rationale, Capability Boundaries & Evaluation Methodology (v5.0)
 
 ## 1. Failure-Mode Diagnosis of Unassisted Reading Pipelines
 

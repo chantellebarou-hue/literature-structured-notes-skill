@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Stage 2: Layout-aware document parser, OCR fallback, section-tree builder, and anchor indexer.
+"""Stage 2 (v5.0): Layout-aware document parser, OCR fallback, section-tree builder, and anchor indexer.
 
 Supports PDF (PyMuPDF geometry XY-cut -> pdftotext -bbox-layout -> pdfplumber -> pdftotext -> pypdf),
-scanned PDF OCR fallback (pdftoppm/PyMuPDF + tesseract), Markdown, TXT, LaTeX, HTML/XML, DOCX, JSON, CSV.
+scanned PDF OCR fallback (pdftoppm/PyMuPDF + tesseract), Markdown, TXT, LaTeX, HTML/XML, DOCX, PPTX, XLSX, JSON, CSV.
 
 Produces:
   - /app/work/doc_index.json     (complete canonical block/section/element index)
@@ -223,6 +223,9 @@ def _is_tiny_figure_fragment(blk: Dict[str, Any]) -> bool:
     """Detect isolated vector-plot tick/axis/node fragments (e.g. '0 1 2 3', '20', 'relu', 'iter. (1e4)')."""
     if blk.get("inside_table_bbox") or blk.get("explicit_heading_level"):
         return False
+    # Never swallow bold large section/appendix headings (e.g. "Attention Visualizations") into figure tick noise
+    if blk.get("is_bold") and blk.get("max_font_size", 0.0) >= 11.0:
+        return False
     txt = common.collapse_whitespace(blk.get("text", ""))
     if not txt or len(txt) > 26:
         return False
@@ -442,7 +445,76 @@ def _reconstruct_visual_table(
     else:
         bx0, bx1 = 0.0, pw
 
-    words = [
+    # Extract word-level tokens with superscript restoration from PyMuPDF spans (e.g. 10^18, O(n^2 · d))
+    span_words: List[Tuple[float, float, float, float, str]] = []
+    try:
+        pdict = page.get_text("dict")
+        # Build token list from spans inside vertical band, preserving raised smaller superscripts as ^exp
+        raw_spans: List[Dict[str, Any]] = []
+        for blk in pdict.get("blocks", []):
+            if blk.get("type", 0) != 0:
+                continue
+            for ln in blk.get("lines", []):
+                for sp in ln.get("spans", []):
+                    st = sp.get("text", "")
+                    if not st or not st.strip():
+                        continue
+                    sb = sp.get("bbox", [0, 0, 0, 0])
+                    if sb[0] >= bx0 - 2 and sb[2] <= bx1 + 2 and sb[1] >= ty0 - 6 and sb[3] <= ty1 + 6:
+                        raw_spans.append({"x0": float(sb[0]), "y0": float(sb[1]), "x1": float(sb[2]), "y1": float(sb[3]), "size": float(sp.get("size", 10.0)), "text": st})
+        if raw_spans:
+            # Group spans into visual rows by y-center tolerance, then merge adjacent spans into word tokens restoring superscripts
+            raw_spans.sort(key=lambda s: ((s["y0"] + s["y1"]) * 0.5, s["x0"]))
+            s_rows: List[List[Any]] = []
+            for sp in raw_spans:
+                cy = (sp["y0"] + sp["y1"]) * 0.5
+                if not s_rows or abs(cy - s_rows[-1][0]) > 4.8:
+                    s_rows.append([cy, [sp]])
+                else:
+                    s_rows[-1][1].append(sp)
+            for _, sps in s_rows:
+                sps.sort(key=lambda s: s["x0"])
+                base_sz = statistics.median([s["size"] for s in sps if s["size"] > 0] or [10.0])
+                # Merge tightly adjacent spans (gap <= 2.5 pt) into words, prefixing raised smaller numeric/letter superscripts with '^'
+                cur_tok = [sps[0]]
+                def _flush_tok(tok_spans: List[Dict[str, Any]]) -> None:
+                    parts: List[str] = []
+                    prev_s: Optional[Dict[str, Any]] = None
+                    for ts in tok_spans:
+                        txt_s = ts["text"]
+                        is_sup = (
+                            prev_s is not None
+                            and ts["size"] <= max(base_sz, prev_s["size"]) * 0.82
+                            and ts["y0"] < prev_s["y0"] - 0.8
+                            and bool(re.match(r"^[+-]?\d{1,3}$|^[a-zA-Z]$", txt_s.strip()))
+                            and bool(re.search(r"[0-9A-Za-z)]$", "".join(parts).rstrip()))
+                        )
+                        if is_sup:
+                            parts.append("^" + txt_s.strip())
+                        else:
+                            parts.append(txt_s)
+                        prev_s = ts
+                    merged = "".join(parts).strip()
+                    if merged:
+                        span_words.append((
+                            min(x["x0"] for x in tok_spans),
+                            min(x["y0"] for x in tok_spans),
+                            max(x["x1"] for x in tok_spans),
+                            max(x["y1"] for x in tok_spans),
+                            merged,
+                        ))
+                for sp in sps[1:]:
+                    gap = sp["x0"] - cur_tok[-1]["x1"]
+                    if gap <= 2.5 and not cur_tok[-1]["text"].endswith(" ") and not sp["text"].startswith(" "):
+                        cur_tok.append(sp)
+                    else:
+                        _flush_tok(cur_tok)
+                        cur_tok = [sp]
+                _flush_tok(cur_tok)
+    except Exception:
+        span_words = []
+
+    words = span_words if span_words else [
         w for w in page.get_text("words")
         if w[0] >= bx0 - 2 and w[2] <= bx1 + 2 and w[1] >= ty0 - 6 and w[3] <= ty1 + 6
     ]
@@ -696,7 +768,10 @@ def _extract_pdf_pymupdf(
             "metadata": {},
         }
 
+    perm_copy_denied = bool(doc.is_encrypted and not (int(getattr(doc, "permissions", 0xFFFF)) & int(getattr(fitz, "PDF_PERM_COPY", 16))))
     metadata = {k: str(v) for k, v in (doc.metadata or {}).items() if v}
+    if perm_copy_denied:
+        metadata["permission_copy_restricted"] = "true"
     pdf_outline = []
     try:
         for lvl, title, page_num in doc.get_toc(simple=True):
@@ -880,7 +955,8 @@ def _extract_pdf_pymupdf(
                     # Fallback to span-intact X/Y visual table reconstruction (never emit mangled word-sliced tables!)
                     vis = _reconstruct_visual_table(page, tb, is_two_col_page)
                     if vis and not vis.get("degraded"):
-                        tqual = "reconstructed_multilevel_verify_raw" if (vis.get("has_spanned_cells") or vis.get("multilevel_header")) else "reconstructed_visual_ok"
+                        # Only flag verify_raw when actual body cells span multiple columns (not clean wrapped headers!)
+                        tqual = "reconstructed_multilevel_verify_raw" if vis.get("has_spanned_cells") else "reconstructed_visual_ok"
                         detected_tables.append({
                             "table_index_on_page": len(detected_tables) + 1,
                             "bbox": vis["bbox"],
@@ -916,6 +992,10 @@ def _extract_pdf_pymupdf(
             pass
 
         page_area = max(1.0, pw * ph)
+        try:
+            drawing_count = len(page.get_drawings())
+        except Exception:
+            drawing_count = 0
         raw_pages.append({
             "pdf_page": pdf_page,
             "width": round(pw, 1),
@@ -924,6 +1004,7 @@ def _extract_pdf_pymupdf(
             "blocks": raw_blocks,
             "image_bboxes": image_bboxes,
             "image_count": img_count,
+            "drawing_count": drawing_count,
             "image_coverage": round(min(1.0, img_area / page_area), 3),
             "detected_tables": detected_tables,
             "rejected_table_candidates": rejected_table_candidates,
@@ -1103,6 +1184,10 @@ def _extract_pdf_pymupdf(
                             page_warnings.append(
                                 f"OCR language pack notice: 'chi_sim' is not installed (available={ocr_langs}); Chinese/CJK glyphs on scanned pages cannot be OCR'd — verify preview PNG ({img_path.name})."
                             )
+                        if (ocr_conf is not None and ocr_conf < 60.0) or qstats["garbled_ratio"] >= 0.15:
+                            page_warnings.append(
+                                f"OCR_UNRELIABLE_VERIFY_PNG: low OCR confidence ({ocr_conf}) or severe garbling (ratio={qstats['garbled_ratio']}); treat illegible spans as cannot_determine and inspect {img_path.name}."
+                            )
                     else:
                         page_warnings.append("OCR attempted but did not yield substantially more usable text.")
                 except Exception as exc:
@@ -1131,6 +1216,7 @@ def _extract_pdf_pymupdf(
             "rejected_table_candidates": rp.get("rejected_table_candidates", []),
             "filtered_figure_labels": filtered_figure_labels,
             "image_count": rp["image_count"],
+            "drawing_count": rp.get("drawing_count", 0),
             "image_coverage": rp["image_coverage"],
             "quality": qstats,
             "ocr_used": ocr_used,
@@ -1140,6 +1226,19 @@ def _extract_pdf_pymupdf(
         })
 
     doc.close()
+    total_extracted_chars = sum(len("".join(b["text"] for b in p["blocks"]).strip()) for p in final_pages)
+    if perm_copy_denied and total_extracted_chars < 40:
+        return {
+            "status": "permission_restricted",
+            "backend": "pymupdf",
+            "error": "PDF restricts text copy/extraction permissions (PDF_PERM_COPY denied) and yields no readable text.",
+            "body_font_size": body_font_size,
+            "metadata": metadata,
+            "pdf_outline": pdf_outline,
+            "pages": final_pages,
+            "unread_pages": [p["pdf_page"] for p in final_pages],
+            "ocr_skipped_due_to_budget": [],
+        }
     doc_status = "partial_time_budget" if (unread_pages or ocr_skipped_budget_pages) else "ok"
     return {
         "status": doc_status,
@@ -1598,6 +1697,196 @@ def _extract_non_pdf(path: Path, tools: Dict[str, Any]) -> Dict[str, Any]:
         except Exception as exc:
             return {"status": "parse_failed", "backend": "docx_xml", "error": str(exc), "pages": [], "pdf_outline": [], "metadata": {}}
 
+    elif ext == ".pptx":
+        try:
+            slide_pages: List[Dict[str, Any]] = []
+            with zipfile.ZipFile(path, "r") as zf:
+                slide_names = [n for n in zf.namelist() if re.fullmatch(r"ppt/slides/slide\d+\.xml", n)]
+                slide_names.sort(key=lambda s: int(re.search(r"(\d+)\.xml$", s).group(1)))
+                ns_a = {"a": "http://schemas.openxmlformats.org/drawingml/2006/main"}
+                for s_idx, sname in enumerate(slide_names, start=1):
+                    s_root = ET.fromstring(zf.read(sname))
+                    s_blocks: List[Dict[str, Any]] = []
+                    texts: List[str] = []
+                    for p_el in s_root.findall(".//a:p", ns_a):
+                        ptxt = common.collapse_whitespace("".join(t.text or "" for t in p_el.findall(".//a:t", ns_a)))
+                        if ptxt:
+                            texts.append(ptxt)
+                    slide_heading = f"Slide {s_idx}: {texts[0][:90]}" if texts else f"Slide {s_idx}"
+                    s_blocks.append({
+                        "text": slide_heading,
+                        "bbox": [0, 0, 0, 0],
+                        "max_font_size": 14.0,
+                        "median_font_size": 14.0,
+                        "is_bold": True,
+                        "explicit_heading_level": 2,
+                        "extraction_method": "pptx_xml",
+                    })
+                    for t_str in (texts[1:] if texts else []):
+                        s_blocks.append({
+                            "text": t_str,
+                            "bbox": [0, 0, 0, 0],
+                            "max_font_size": 10.0,
+                            "median_font_size": 10.0,
+                            "is_bold": False,
+                            "extraction_method": "pptx_xml",
+                        })
+                    joined_s = "\n\n".join(b["text"] for b in s_blocks)
+                    slide_pages.append({
+                        "pdf_page": s_idx,
+                        "printed_page": None,
+                        "layout_type": "single_column",
+                        "width": 0.0,
+                        "height": 0.0,
+                        "blocks": s_blocks,
+                        "running_headers_footers": [],
+                        "detected_tables": [],
+                        "image_count": 0,
+                        "image_coverage": 0.0,
+                        "quality": common.detect_script_stats(joined_s),
+                        "ocr_used": False,
+                        "ocr_confidence": None,
+                        "preview_image": None,
+                        "warnings": [],
+                    })
+            if not slide_pages:
+                return {"status": "empty_file", "backend": "pptx_xml", "error": "PPTX contains 0 slides.", "pages": [], "pdf_outline": [], "metadata": {}}
+            return {
+                "status": "ok",
+                "backend": "non_pdf(.pptx)",
+                "body_font_size": 10.0,
+                "metadata": metadata,
+                "pdf_outline": [],
+                "pages": slide_pages,
+            }
+        except Exception as exc:
+            return {"status": "parse_failed", "backend": "pptx_xml", "error": str(exc), "pages": [], "pdf_outline": [], "metadata": {}}
+
+    elif ext == ".xlsx":
+        try:
+            sheet_pages: List[Dict[str, Any]] = []
+            with zipfile.ZipFile(path, "r") as zf:
+                shared: List[str] = []
+                if "xl/sharedStrings.xml" in zf.namelist():
+                    ss_root = ET.fromstring(zf.read("xl/sharedStrings.xml"))
+                    for si in ss_root.findall(".//{*}si"):
+                        shared.append("".join(t.text or "" for t in si.findall(".//{*}t")))
+                sheet_titles: List[str] = []
+                if "xl/workbook.xml" in zf.namelist():
+                    wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
+                    for sh in wb_root.findall(".//{*}sheet"):
+                        if sh.attrib.get("name"):
+                            sheet_titles.append(sh.attrib["name"])
+                sheet_files = [n for n in zf.namelist() if re.fullmatch(r"xl/worksheets/sheet\d+\.xml", n)]
+                sheet_files.sort(key=lambda s: int(re.search(r"(\d+)\.xml$", s).group(1)))
+
+                def _col_idx(cell_ref: str) -> int:
+                    letters = re.match(r"([A-Z]+)", cell_ref or "")
+                    if not letters:
+                        return 0
+                    idx_v = 0
+                    for ch in letters.group(1):
+                        idx_v = idx_v * 26 + (ord(ch) - ord("A") + 1)
+                    return max(0, idx_v - 1)
+
+                for sh_i, sf in enumerate(sheet_files, start=1):
+                    sh_name = sheet_titles[sh_i - 1] if (sh_i - 1) < len(sheet_titles) else f"Sheet{sh_i}"
+                    sh_root = ET.fromstring(zf.read(sf))
+                    rows_out: List[List[str]] = []
+                    for row_el in sh_root.findall(".//{*}sheetData/{*}row")[:400]:
+                        row_map: Dict[int, str] = {}
+                        max_c = -1
+                        for c_el in row_el.findall("{*}c"):
+                            ci = _col_idx(c_el.attrib.get("r", ""))
+                            ctype = c_el.attrib.get("t", "")
+                            val_s = ""
+                            if ctype == "inlineStr":
+                                val_s = "".join(t.text or "" for t in c_el.findall(".//{*}t"))
+                            else:
+                                v_el = c_el.find("{*}v")
+                                if v_el is not None and v_el.text is not None:
+                                    if ctype == "s":
+                                        si_idx = int(v_el.text)
+                                        val_s = shared[si_idx] if 0 <= si_idx < len(shared) else v_el.text
+                                    else:
+                                        val_s = v_el.text
+                            val_s = common.collapse_whitespace(val_s)
+                            row_map[ci] = val_s
+                            if ci > max_c:
+                                max_c = ci
+                        if max_c >= 0:
+                            row_cells = [row_map.get(c, "") for c in range(max_c + 1)]
+                            if any(row_cells):
+                                rows_out.append(row_cells)
+                    sh_blocks: List[Dict[str, Any]] = [{
+                        "text": f"Sheet {sh_i}: {sh_name}",
+                        "bbox": [0, 0, 0, 0],
+                        "max_font_size": 14.0,
+                        "median_font_size": 14.0,
+                        "is_bold": True,
+                        "explicit_heading_level": 2,
+                        "extraction_method": "xlsx_xml",
+                    }]
+                    det_tables: List[Dict[str, Any]] = []
+                    if rows_out:
+                        ncols = max(len(r) for r in rows_out)
+                        norm_rows = [r + [""] * (ncols - len(r)) for r in rows_out]
+                        md_lines = [
+                            "| " + " | ".join(c.replace("|", "\\|") for c in norm_rows[0]) + " |",
+                            "|" + "|".join(["---"] * ncols) + "|",
+                        ]
+                        for dr in norm_rows[1:]:
+                            md_lines.append("| " + " | ".join(c.replace("|", "\\|") for c in dr) + " |")
+                        md_tbl = "\n".join(md_lines)
+                        sh_blocks.append({
+                            "text": md_tbl,
+                            "bbox": [0, 0, 0, 0],
+                            "max_font_size": 10.0,
+                            "median_font_size": 10.0,
+                            "is_bold": False,
+                            "extraction_method": "xlsx_xml",
+                        })
+                        det_tables.append({
+                            "table_index_on_page": 1,
+                            "row_count": len(norm_rows),
+                            "col_count": ncols,
+                            "rows_preview": norm_rows[:20],
+                            "markdown": md_tbl,
+                            "visual_lines": [],
+                            "table_quality": "ok",
+                            "quality_issues": [],
+                        })
+                    joined_sh = "\n\n".join(b["text"] for b in sh_blocks)
+                    sheet_pages.append({
+                        "pdf_page": sh_i,
+                        "printed_page": None,
+                        "layout_type": "single_column",
+                        "width": 0.0,
+                        "height": 0.0,
+                        "blocks": sh_blocks,
+                        "running_headers_footers": [],
+                        "detected_tables": det_tables,
+                        "image_count": 0,
+                        "image_coverage": 0.0,
+                        "quality": common.detect_script_stats(joined_sh),
+                        "ocr_used": False,
+                        "ocr_confidence": None,
+                        "preview_image": None,
+                        "warnings": [],
+                    })
+            if not sheet_pages:
+                return {"status": "empty_file", "backend": "xlsx_xml", "error": "XLSX contains 0 worksheets.", "pages": [], "pdf_outline": [], "metadata": {}}
+            return {
+                "status": "ok",
+                "backend": "non_pdf(.xlsx)",
+                "body_font_size": 10.0,
+                "metadata": metadata,
+                "pdf_outline": [],
+                "pages": sheet_pages,
+            }
+        except Exception as exc:
+            return {"status": "parse_failed", "backend": "xlsx_xml", "error": str(exc), "pages": [], "pdf_outline": [], "metadata": {}}
+
     elif ext in (".csv", ".tsv"):
         delim = "\t" if ext == ".tsv" else ","
         with path.open("r", encoding="utf-8", errors="replace", newline="") as f:
@@ -1703,11 +1992,17 @@ def _classify_heading(
             return int(explicit_lvl), m_ar.group(1), txt
         return int(explicit_lvl), "", txt
 
-    # After References starts, only allow Appendix/Supplementary headings (prevent citations like "1. Smith..." becoming sections!)
+    # After References starts, allow Appendix/Supplementary headings AND outline/large-bold non-citation headings (e.g. "Attention Visualizations")
     low_clean = re.sub(r"[:.\s]+$", "", txt.lower())
     if in_references:
         if re.match(r"^(?:appendix|supplementary|supporting|附录|补充材料)", low_clean):
             return 1, "", txt
+        is_citation_line = bool(re.match(r"^\[\d+\]|^\d+\.\s+[A-Z][a-z]+,", txt))
+        if not is_citation_line and len(txt) <= 80 and not txt.endswith((".", "。", ",")):
+            if common.normalize_for_match(txt) in outline_titles:
+                return 1, "", txt
+            if block.get("max_font_size", 0.0) >= body_font_size * 1.15 and block.get("is_bold", False) and len(txt.split()) <= 8:
+                return 1, "", txt
         return None
 
     # Reject normal prose sentences ending with period (except short numbered headings like "1. Introduction.")
@@ -1826,16 +2121,23 @@ def build_document_structure(
         pdf_page = page["pdf_page"]
         printed_page = page.get("printed_page")
 
-        # Also record geometric/visual tables with R5 quality metadata
-        for dt in page.get("detected_tables", []):
+        # Also record geometric/visual tables with R5 quality metadata, linking to matching Table N caption on this page
+        page_tab_caps = []
+        for blk_c in page.get("blocks", []):
+            mc = TABLE_CAPTION_RE.match(common.collapse_whitespace(blk_c.get("text", "")))
+            if mc:
+                page_tab_caps.append((f"Tab.{mc.group(1)}", common.collapse_whitespace(blk_c["text"])[:220]))
+        for dt_i, dt in enumerate(page.get("detected_tables", [])):
+            linked_tid = page_tab_caps[dt_i][0] if dt_i < len(page_tab_caps) else f"AutoTab#{dt['table_index_on_page']}"
+            linked_cap = page_tab_caps[dt_i][1] if dt_i < len(page_tab_caps) else ""
             tables.append({
                 "table_id": f"AutoTab_p{pdf_page}_{dt['table_index_on_page']}",
-                "label": f"Detected Table (p.{pdf_page} #{dt['table_index_on_page']})",
+                "label": f"{linked_tid} (p.{pdf_page})",
                 "pdf_page": pdf_page,
                 "printed_page": printed_page,
                 "sec_id": current_sec["sec_id"],
                 "para_idx": None,
-                "caption": "",
+                "caption": linked_cap,
                 "row_count": dt["row_count"],
                 "col_count": dt["col_count"],
                 "rows_preview": dt["rows_preview"],
@@ -1843,10 +2145,11 @@ def build_document_structure(
                 "visual_lines": dt.get("visual_lines", []),
                 "table_quality": dt.get("table_quality", "ok"),
                 "quality_issues": dt.get("quality_issues", []),
-                "anchor": common.format_anchor(doc_id, pdf_page, current_sec["sec_id"], None, printed_page, f"AutoTab#{dt['table_index_on_page']}"),
+                "anchor": common.format_anchor(doc_id, pdf_page, None, None, printed_page, linked_tid),
             })
 
-        for blk in page.get("blocks", []):
+        page_blocks = page.get("blocks", [])
+        for blk_i, blk in enumerate(page_blocks):
             text = blk["text"].strip()
             if not text:
                 continue
@@ -1864,7 +2167,9 @@ def build_document_structure(
                 and common.normalize_for_match(text) == common.normalize_for_match(detected_title)
                 and blk.get("explicit_heading_level") != 2
             )
-            heading_hit = None if is_first_title_block else _classify_heading(blk, body_font, in_references, outline_titles, in_toc=in_toc)
+            next_blk_txt = common.collapse_whitespace(page_blocks[blk_i + 1]["text"]) if (blk_i + 1) < len(page_blocks) else ""
+            is_toc_split_entry = in_toc and bool(re.fullmatch(r"\d{1,3}", next_blk_txt))
+            heading_hit = None if (is_first_title_block or is_toc_split_entry) else _classify_heading(blk, body_font, in_references, outline_titles, in_toc=in_toc)
 
             if heading_hit is not None:
                 lvl, num_tag, clean_hd = heading_hit
@@ -2034,6 +2339,27 @@ def build_document_structure(
         if p.get("printed_page") and str(p["printed_page"]) != str(p["pdf_page"])
     ]
 
+    # v4.1 Figure & Formula Extraction Gap diagnostics (surface visual-only plots & formula/table garbling explicitly)
+    figure_formula_gaps: List[str] = []
+    figs_by_page: Dict[int, List[str]] = {}
+    for fg in figures:
+        figs_by_page.setdefault(int(fg.get("pdf_page") or 0), []).append(str(fg.get("figure_id") or "Fig"))
+    for p in pages:
+        pg = p["pdf_page"]
+        ic = int(p.get("image_count") or 0)
+        dc = int(p.get("drawing_count") or 0)
+        q = p.get("quality") or {}
+        rt = len(p.get("rejected_table_candidates") or [])
+        if pg in figs_by_page and (ic >= 1 or dc >= 35):
+            fids = "/".join(figs_by_page[pg][:3])
+            figure_formula_gaps.append(
+                f"p.{pg} ({fids}): visual figure/plot detected (images={ic}, vectors={dc}); values shown only in plotted curves are not in text layer."
+            )
+        if q.get("garbled_ratio", 0.0) >= 0.04 or q.get("cid_tokens", 0) >= 2 or rt > 0:
+            figure_formula_gaps.append(
+                f"p.{pg}: formula/font/table extraction gap (garbled={q.get('garbled_ratio')}, cid={q.get('cid_tokens')}, rejected_tables={rt}); verify raw page/PNG or mark cannot_determine."
+            )
+
     return {
         "doc_id": doc_id,
         "source_path": str(source_path.resolve()),
@@ -2053,6 +2379,7 @@ def build_document_structure(
         "ocr_pages": ocr_pages,
         "unread_pages": extracted.get("unread_pages", []),
         "ocr_skipped_due_to_budget": extracted.get("ocr_skipped_due_to_budget", []),
+        "figure_formula_gaps": figure_formula_gaps[:12],
         "page_warnings": warn_pages,
         "pdf_outline": extracted.get("pdf_outline", []),
         "sections": sections,
@@ -2230,14 +2557,24 @@ def main() -> int:
     parser.add_argument("--input-dir", default="/input", help="Input directory (default: /input)")
     parser.add_argument("--work-dir", default="/app/work", help="Working directory (default: /app/work)")
     parser.add_argument("--files", nargs="*", default=None, help="Explicit list of source files (overrides case_plan.json)")
-    parser.add_argument("--ocr", choices=["auto", "always", "never"], default="auto", help="OCR policy for scanned/garbled PDF pages")
-    parser.add_argument("--max-ocr-pages", type=int, default=25, help="Max PDF pages to OCR per document (budget guard)")
-    parser.add_argument("--max-render-pages", type=int, default=8, help="Max preview PNG pages to render when OCR unavailable")
-    parser.add_argument("--time-budget-s", type=float, default=240.0, help="Wall-clock preprocessing budget in seconds (0=unlimited)")
-    parser.add_argument("--ocr-reserve-s", type=float, default=60.0, help="Stop launching new OCR pages when remaining time <= this many seconds")
+    parser.add_argument("--config", default=None, help="Optional reusable parser config JSON (e.g. templates/parser_config.default.json)")
+    parser.add_argument("--ocr", choices=["auto", "always", "never"], default=None, help="OCR policy for scanned/garbled PDF pages")
+    parser.add_argument("--max-ocr-pages", type=int, default=None, help="Max PDF pages to OCR per document (budget guard)")
+    parser.add_argument("--max-render-pages", type=int, default=None, help="Max preview PNG pages to render when OCR unavailable")
+    parser.add_argument("--time-budget-s", type=float, default=None, help="Wall-clock preprocessing budget in seconds (0=unlimited)")
+    parser.add_argument("--ocr-reserve-s", type=float, default=None, help="Stop launching new OCR pages when remaining time <= this many seconds")
     args = parser.parse_args()
 
-    deadline_mono = (time.monotonic() + args.time_budget_s) if (args.time_budget_s and args.time_budget_s > 0) else None
+    cfg: Dict[str, Any] = {}
+    if args.config and Path(args.config).exists():
+        cfg = common.load_json(Path(args.config))
+    ocr_mode = args.ocr if args.ocr is not None else str(cfg.get("ocr_mode", "auto"))
+    max_ocr_pages = args.max_ocr_pages if args.max_ocr_pages is not None else int(cfg.get("max_ocr_pages", 25))
+    max_render_pages = args.max_render_pages if args.max_render_pages is not None else int(cfg.get("max_render_pages", 8))
+    time_budget_s = args.time_budget_s if args.time_budget_s is not None else float(cfg.get("time_budget_s", 240.0))
+    ocr_reserve_s = args.ocr_reserve_s if args.ocr_reserve_s is not None else float(cfg.get("ocr_reserve_s", 60.0))
+
+    deadline_mono = (time.monotonic() + time_budget_s) if (time_budget_s and time_budget_s > 0) else None
 
     work_dir = Path(args.work_dir)
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -2275,8 +2612,8 @@ def main() -> int:
         used_ids.add(doc_id)
 
         entry = parse_single_file(
-            sp, doc_id, work_dir, tools, args.ocr, args.max_ocr_pages, args.max_render_pages,
-            deadline_monotonic=deadline_mono, ocr_reserve_s=args.ocr_reserve_s,
+            sp, doc_id, work_dir, tools, ocr_mode, max_ocr_pages, max_render_pages,
+            deadline_monotonic=deadline_mono, ocr_reserve_s=ocr_reserve_s,
         )
         sec_files = write_section_chunks(entry, chunks_root)
         docs.append(entry)

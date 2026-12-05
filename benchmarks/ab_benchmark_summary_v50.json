@@ -1,0 +1,318 @@
+{
+  "schema_version": "ab-benchmark-summary/v5.0",
+  "skill_version": "5.0.0",
+  "executable_skill_sha256": "d9100908f499f153233c357f7d5ecf48719d20b075c175193f4833aed98c1227",
+  "parser_config_sha256": "b6588b60e13a863ef9a238d49714d0e03aac225b59d61642f3e2acef44af0c2a",
+  "model": "deepseek-flash",
+  "budgets": {
+    "max_requests": 64,
+    "max_tokens_per_turn": 16384,
+    "max_wall_s": 900
+  },
+  "aggregate_fair_ab": {
+    "base": {
+      "claims_denominator": 31,
+      "claim_coverage": 1.0,
+      "value_unit_accuracy": 1.0,
+      "condition_preservation": 0.9355,
+      "exact_page_grounding": 1.0,
+      "literal_quote_hits": "122/150",
+      "literal_quote_hit_rate": 0.8133,
+      "exact_page_quote_rate": 0.8067,
+      "missed_quotes_total": 28,
+      "total_requests": 209,
+      "total_wall_s": 1970.88,
+      "total_tokens": 12715622
+    },
+    "skill_v50": {
+      "claims_denominator": 31,
+      "claim_coverage": 1.0,
+      "value_unit_accuracy": 1.0,
+      "condition_preservation": 0.9677,
+      "exact_page_grounding": 1.0,
+      "literal_quote_hits": "284/284",
+      "literal_quote_hit_rate": 1.0,
+      "exact_page_quote_rate": 0.9965,
+      "missed_quotes_total": 0,
+      "total_requests": 100,
+      "total_wall_s": 948.36,
+      "total_tokens": 5167687
+    }
+  },
+  "cases_fair_ab_compact": {
+    "case_01_single_paper_tables": {
+      "base": {
+        "run_id": "c1_base_final",
+        "claims_denominator": 8,
+        "claim_coverage": 1.0,
+        "value_unit_accuracy": 1.0,
+        "condition_preservation": 1.0,
+        "exact_page_grounding": 1.0,
+        "section_recall": 1.0,
+        "literal_quote_hits": "41/42",
+        "exact_page_quote_rate": 0.9524,
+        "schema_unknown_fields": []
+      },
+      "skill_v50": {
+        "run_id": "c1_skill_v50_r01",
+        "claims_denominator": 8,
+        "claim_coverage": 1.0,
+        "value_unit_accuracy": 1.0,
+        "condition_preservation": 1.0,
+        "exact_page_grounding": 1.0,
+        "section_recall": 1.0,
+        "literal_quote_hits": "71/71",
+        "exact_page_quote_rate": 1.0,
+        "schema_unknown_fields": []
+      }
+    },
+    "case_02_multi_paper_synthesis": {
+      "base": {
+        "run_id": "c2_base_final",
+        "claims_denominator": 9,
+        "claim_coverage": 1.0,
+        "value_unit_accuracy": 1.0,
+        "condition_preservation": 0.8889,
+        "exact_page_grounding": 1.0,
+        "section_recall": 0.9286,
+        "literal_quote_hits": "31/37",
+        "exact_page_quote_rate": 0.8378,
+        "schema_unknown_fields": []
+      },
+      "skill_v50": {
+        "run_id": "c2_skill_v50_r01",
+        "claims_denominator": 9,
+        "claim_coverage": 1.0,
+        "value_unit_accuracy": 1.0,
+        "condition_preservation": 0.8889,
+        "exact_page_grounding": 1.0,
+        "section_recall": 1.0,
+        "literal_quote_hits": "144/144",
+        "exact_page_quote_rate": 0.9931,
+        "schema_unknown_fields": []
+      }
+    },
+    "case_03_strict_contract_label_trap": {
+      "base": {
+        "run_id": "c3_base_final",
+        "claims_denominator": 7,
+        "claim_coverage": 1.0,
+        "value_unit_accuracy": 1.0,
+        "condition_preservation": 0.8571,
+        "exact_page_grounding": 1.0,
+        "section_recall": "unknown",
+        "literal_quote_hits": "32/53",
+        "exact_page_quote_rate": 0.6038,
+        "schema_unknown_fields": [
+          "paper_card",
+          "sections"
+        ]
+      },
+      "skill_v50": {
+        "run_id": "c3_skill_v50_r01",
+        "claims_denominator": 7,
+        "claim_coverage": 1.0,
+        "value_unit_accuracy": 1.0,
+        "condition_preservation": 1.0,
+        "exact_page_grounding": 1.0,
+        "section_recall": "unknown",
+        "literal_quote_hits": "45/45",
+        "exact_page_quote_rate": 1.0,
+        "schema_unknown_fields": [
+          "paper_card",
+          "sections"
+        ]
+      }
+    },
+    "case_04_edge_stress_pack": {
+      "base": {
+        "run_id": "c4_base_v41",
+        "claims_denominator": 7,
+        "claim_coverage": 1.0,
+        "value_unit_accuracy": 1.0,
+        "condition_preservation": 1.0,
+        "exact_page_grounding": 1.0,
+        "section_recall": 1.0,
+        "literal_quote_hits": "18/18",
+        "exact_page_quote_rate": 1.0,
+        "schema_unknown_fields": [
+          "paper_card"
+        ]
+      },
+      "skill_v50": {
+        "run_id": "c4_skill_v50_r01",
+        "claims_denominator": 7,
+        "claim_coverage": 1.0,
+        "value_unit_accuracy": 1.0,
+        "condition_preservation": 1.0,
+        "exact_page_grounding": 1.0,
+        "section_recall": 1.0,
+        "literal_quote_hits": "24/24",
+        "exact_page_quote_rate": 1.0,
+        "schema_unknown_fields": []
+      }
+    }
+  },
+  "runs": [
+    {
+      "run_id": "c1_base_final",
+      "case_id": "case_01_single_paper_tables",
+      "condition": "base",
+      "skill_version": "none",
+      "metrics": {
+        "stop_reason": "finished(stop)",
+        "requests_used": 55,
+        "wall_s": 554.53,
+        "total_tokens": 3237764,
+        "verify_notes_runs": 0
+      },
+      "length_truncations": 0,
+      "verification_passed": null,
+      "verification_error_count": null,
+      "warning_counts_by_severity": null,
+      "numeric_grounding_rate": null
+    },
+    {
+      "run_id": "c1_skill_v50_r01",
+      "case_id": "case_01_single_paper_tables",
+      "condition": "skill_v50",
+      "skill_version": "5.0.0",
+      "metrics": {
+        "stop_reason": "finished(stop)",
+        "requests_used": 26,
+        "wall_s": 291.53,
+        "total_tokens": 1338665,
+        "verify_notes_runs": 2
+      },
+      "length_truncations": 0,
+      "verification_passed": true,
+      "verification_error_count": 0,
+      "warning_counts_by_severity": {
+        "high": 0,
+        "medium": 8,
+        "low": 17
+      },
+      "numeric_grounding_rate": 0.9745
+    },
+    {
+      "run_id": "c2_base_final",
+      "case_id": "case_02_multi_paper_synthesis",
+      "condition": "base",
+      "skill_version": "none",
+      "metrics": {
+        "stop_reason": "finished(stop)",
+        "requests_used": 53,
+        "wall_s": 533.25,
+        "total_tokens": 4221319,
+        "verify_notes_runs": 0
+      },
+      "length_truncations": 1,
+      "verification_passed": null,
+      "verification_error_count": null,
+      "warning_counts_by_severity": null,
+      "numeric_grounding_rate": null
+    },
+    {
+      "run_id": "c2_skill_v50_r01",
+      "case_id": "case_02_multi_paper_synthesis",
+      "condition": "skill_v50",
+      "skill_version": "5.0.0",
+      "metrics": {
+        "stop_reason": "finished(stop)",
+        "requests_used": 27,
+        "wall_s": 301.33,
+        "total_tokens": 1850575,
+        "verify_notes_runs": 2
+      },
+      "length_truncations": 0,
+      "verification_passed": true,
+      "verification_error_count": 0,
+      "warning_counts_by_severity": {
+        "high": 0,
+        "medium": 32,
+        "low": 36
+      },
+      "numeric_grounding_rate": 0.9459
+    },
+    {
+      "run_id": "c3_base_final",
+      "case_id": "case_03_strict_contract_label_trap",
+      "condition": "base",
+      "skill_version": "none",
+      "metrics": {
+        "stop_reason": "finished(stop)",
+        "requests_used": 56,
+        "wall_s": 389.77,
+        "total_tokens": 3009465,
+        "verify_notes_runs": 0
+      },
+      "length_truncations": 0,
+      "verification_passed": null,
+      "verification_error_count": null,
+      "warning_counts_by_severity": null,
+      "numeric_grounding_rate": null
+    },
+    {
+      "run_id": "c3_skill_v50_r01",
+      "case_id": "case_03_strict_contract_label_trap",
+      "condition": "skill_v50",
+      "skill_version": "5.0.0",
+      "metrics": {
+        "stop_reason": "finished(stop)",
+        "requests_used": 26,
+        "wall_s": 157.95,
+        "total_tokens": 1325389,
+        "verify_notes_runs": 1
+      },
+      "length_truncations": 0,
+      "verification_passed": true,
+      "verification_error_count": 0,
+      "warning_counts_by_severity": {
+        "high": 0,
+        "medium": 73,
+        "low": 1
+      },
+      "numeric_grounding_rate": 0.4331
+    },
+    {
+      "run_id": "c4_base_v41",
+      "case_id": "case_04_edge_stress_pack",
+      "condition": "base",
+      "skill_version": "none",
+      "metrics": {
+        "stop_reason": "finished(stop)",
+        "requests_used": 45,
+        "wall_s": 493.33,
+        "total_tokens": 2247074,
+        "verify_notes_runs": 0
+      },
+      "length_truncations": 1,
+      "verification_passed": null,
+      "verification_error_count": null,
+      "warning_counts_by_severity": null,
+      "numeric_grounding_rate": null
+    },
+    {
+      "run_id": "c4_skill_v50_r01",
+      "case_id": "case_04_edge_stress_pack",
+      "condition": "skill_v50",
+      "skill_version": "5.0.0",
+      "metrics": {
+        "stop_reason": "finished(stop)",
+        "requests_used": 21,
+        "wall_s": 197.55,
+        "total_tokens": 653058,
+        "verify_notes_runs": 1
+      },
+      "length_truncations": 0,
+      "verification_passed": true,
+      "verification_error_count": 0,
+      "warning_counts_by_severity": {
+        "high": 0,
+        "medium": 19,
+        "low": 19
+      },
+      "numeric_grounding_rate": 0.9124
+    }
+  ]
+}

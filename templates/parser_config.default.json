@@ -1,0 +1,42 @@
+{
+  "schema_version": "parser-config/v1",
+  "description": "Reusable parsing, layout, OCR budget, and reading-packet configuration for literature-structured-notes (v5.0). Pass via --config templates/parser_config.default.json; explicit CLI flags always override config values.",
+  "ocr_mode": "auto",
+  "max_ocr_pages": 25,
+  "max_render_pages": 8,
+  "time_budget_s": 240.0,
+  "ocr_reserve_s": 60.0,
+  "single_packet_limit": 36000,
+  "part_char_budget": 14500,
+  "layout": {
+    "header_footer_margin_ratio": 0.095,
+    "two_column_span_ratio": 0.56,
+    "table_quality_gate_enabled": true,
+    "figure_formula_gap_detection": true
+  },
+  "presets": {
+    "standard_arxiv": {
+      "ocr_mode": "auto",
+      "part_char_budget": 14500,
+      "time_budget_s": 240.0
+    },
+    "ieee_two_column": {
+      "ocr_mode": "auto",
+      "part_char_budget": 14500,
+      "time_budget_s": 240.0
+    },
+    "scanned_archive": {
+      "ocr_mode": "always",
+      "max_ocr_pages": 30,
+      "max_render_pages": 12,
+      "time_budget_s": 300.0,
+      "ocr_reserve_s": 75.0
+    },
+    "ultra_long_thesis": {
+      "ocr_mode": "auto",
+      "single_packet_limit": 28000,
+      "part_char_budget": 14500,
+      "time_budget_s": 240.0
+    }
+  }
+}
