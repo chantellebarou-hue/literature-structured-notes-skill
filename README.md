@@ -48,7 +48,7 @@ An Agent-callable Skill for transforming real scientific papers (single papers, 
 │   ├── minimal_result_example.json              # Verified result.json generated on the synthetic mini-paper
 │   ├── minimal_notes_example.md                 # SHA-256-bound v5.0 zero-truncation Markdown rendered via finalize_notes.py
 │   ├── minimal_paper_card_example.csv           # Horizontal 16-column comparable paper card CSV
-│   └── minimal_knowledge_points_example.jsonl   # Searchable JSONL knowledge points & findings export
+│   └── minimal_knowledge_points_example.txt     # Searchable JSONL-formatted knowledge points & findings example (.txt for Skill resource allowlist)
 ├── benchmarks/
 │   ├── controlled_ab_report.md                  # Single-source equal-denominator Base vs. Skill v5.0 evaluation report & boundaries
 │   ├── ab_benchmark_summary_v50.json            # Machine-readable canonical 4-case A/B summary (single v5.0.0 codebase)
